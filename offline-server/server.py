@@ -41,7 +41,7 @@ import random
 import sqlite3
 
 import struct
-
+import threading
 import time
 
 import uuid
@@ -50,7 +50,12 @@ from datetime import datetime
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import sys
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path or sys.path[0] != str(ROOT):
+    sys.path.insert(0, str(ROOT))
 
 from urllib.parse import urlsplit
 
@@ -61,8 +66,6 @@ from amf3 import decode_envelope, plain, AMFObject
 
 
 
-
-ROOT = Path(__file__).resolve().parent
 
 CAPTURE_DIR = ROOT / "captures"
 
@@ -703,6 +706,12 @@ def _build_role_data() -> bytes:
     now_ts = float(int(time.time()))
 
     role = _get_role()
+    _ensure_daily_fresh(role)
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    prestige_can_claim = (role.get("prestige_reward_claimed_date", "") != today_str) and bool(role.get("prestige_reward_get", True))
+    active_sweep_id = int(role.get("raid_sweep_id", 0) or 0)
+    if active_sweep_id > 0 and float(role.get("raid_sweep_end_ts", 0.0) or 0.0) <= now_ts:
+        active_sweep_id = 0
     disp_fig, disp_face = _get_display_figure(role)
 
     fields = [
@@ -749,7 +758,7 @@ def _build_role_data() -> bytes:
 
         ("copper",                  _amf3_double(float(role["copper"]))),
 
-        ("prestige_reward_get",     _amf3_bool(bool(role.get("prestige_reward_get", False)))),
+        ("prestige_reward_get",     _amf3_bool(prestige_can_claim)),
 
         ("camp_bot_id",             _amf3_int(0)),
 
@@ -772,7 +781,7 @@ def _build_role_data() -> bytes:
 
         ("middle_token",            _amf3_int(0)),
 
-        ("raid_sweep_id",           _amf3_int(0)),
+        ("raid_sweep_id",           _amf3_int(active_sweep_id)),
 
         ("create_reward_get",       _amf3_bool(False)),
 
@@ -1033,6 +1042,46 @@ def _calc_general_stats(is_proto: bool, id_val: int, lvl: int) -> dict:
     }
 
 
+def _calc_talent_bonuses(role: dict) -> dict:
+    """Compute stat and growth ceiling bonuses from role_talents (通用/主角天赋) & awakened_talents (船员天赋)."""
+    res = {
+        "hp": 0, "physical_attack": 0, "spell_attack": 0,
+        "physical_defence": 0, "spell_defence": 0, "speed": 0,
+        "hit": 0, "critic": 0, "critic_resist": 0, "dodge_resist": 0,
+        "parry_penerate": 0, "parry_resist": 0,
+        "physical_penerate": 0, "spell_penerate": 0,
+        "str_ceil_pct": 0.0, "agi_ceil_pct": 0.0, "sta_ceil_pct": 0.0, "int_ceil_pct": 0.0,
+    }
+    rt = role.get("role_talents", {})
+    if isinstance(rt, dict):
+        # cfg_talent_role 1..15
+        res["physical_attack"] += int(rt.get("1", 0) or 0) * 300
+        res["spell_attack"]    += int(rt.get("1", 0) or 0) * 300
+        res["hp"]              += int(rt.get("2", 0) or 0) * 1000 + int(rt.get("8", 0) or 0) * 3000
+        res["hit"]             += int(rt.get("3", 0) or 0) * 15
+        res["critic"]          += int(rt.get("4", 0) or 0) * 10
+        res["parry_penerate"]  += int(rt.get("5", 0) or 0) * 15
+        res["speed"]           += int(rt.get("6", 0) or 0) * 200
+        res["critic_resist"]   += int(rt.get("7", 0) or 0) * 10
+        res["dodge_resist"]    += int(rt.get("9", 0) or 0) * 10
+        res["parry_resist"]    += int(rt.get("10", 0) or 0) * 10
+        res["physical_penerate"] += int(rt.get("11", 0) or 0) * 5
+        res["spell_penerate"]    += int(rt.get("11", 0) or 0) * 5
+        res["str_ceil_pct"]    += int(rt.get("12", 0) or 0) * 0.30
+        res["int_ceil_pct"]    += int(rt.get("13", 0) or 0) * 0.30
+        res["sta_ceil_pct"]    += int(rt.get("14", 0) or 0) * 0.30
+        res["agi_ceil_pct"]    += int(rt.get("15", 0) or 0) * 0.30
+    ct = role.get("awakened_talents", {})
+    if isinstance(ct, dict):
+        # cfg_talent: 1=hp(50), 2=phy_atk(35), 3=phy_def(30), 4=spe_atk(35), 5=spe_def(30)
+        res["hp"]               += int(ct.get("1", 0) or 0) * 50
+        res["physical_attack"]  += int(ct.get("2", 0) or 0) * 35
+        res["physical_defence"] += int(ct.get("3", 0) or 0) * 30
+        res["spell_attack"]     += int(ct.get("4", 0) or 0) * 35
+        res["spell_defence"]    += int(ct.get("5", 0) or 0) * 30
+    return res
+
+
 def _get_grow_limits(is_proto: bool, job_or_gid: int, lvl: int) -> dict:
     """Calculate authentic cultivation growth base and ceilings based on cfg_job / cfg_general."""
     lvl = max(1, int(lvl))
@@ -1067,10 +1116,11 @@ def _get_grow_limits(is_proto: bool, job_or_gid: int, lvl: int) -> dict:
     ig_int = round(float(ig or 2.0) * 100)
 
     step = lvl // 10
-    max_add_str = int(step * float(sap or 0.25) * 100 + float(sac or 1.0) * 100)
-    max_add_agi = int(step * float(aap or 0.25) * 100 + float(aac or 1.0) * 100)
-    max_add_sta = int(step * float(stap or 0.25) * 100 + float(stac or 1.0) * 100)
-    max_add_int = int(step * float(iap or 0.25) * 100 + float(iac or 1.0) * 100)
+    tb = _calc_talent_bonuses(_get_role())
+    max_add_str = int((step * float(sap or 0.25) * 100 + float(sac or 1.0) * 100) * (1.0 + tb["str_ceil_pct"]))
+    max_add_agi = int((step * float(aap or 0.25) * 100 + float(aac or 1.0) * 100) * (1.0 + tb["agi_ceil_pct"]))
+    max_add_sta = int((step * float(stap or 0.25) * 100 + float(stac or 1.0) * 100) * (1.0 + tb["sta_ceil_pct"]))
+    max_add_int = int((step * float(iap or 0.25) * 100 + float(iac or 1.0) * 100) * (1.0 + tb["int_ceil_pct"]))
 
     return {
         "str_grow": sg_int, "agi_grow": ag_int, "sta_grow": stg_int, "int_grow": ig_int,
@@ -1104,20 +1154,27 @@ def _build_generals_list() -> bytes:
         ("level",        _amf3_int(1)),
     ])
 
-    # ★ Build skills array: starter (idx=1) + any awakened slots 2/3
+    # ★ Build skills array: starter (idx=1) + any awakened passive slots 2/3 (sanitizing any legacy active skill)
     skills_list = [starter_skill]
     awakened = role.get("awakened_skills", {})
     aw_key = str(cfg["figure"])
-    if aw_key in awakened:
+    if aw_key in awakened and isinstance(awakened[aw_key], dict):
+        used_sk = {int(cfg["skill"])}
+        valid_proto_passives = set(_get_valid_job_passives(cfg["job"], int(cfg["skill"])))
         for slot_idx, entry in sorted(awakened[aw_key].items()):
-            # 兼容旧格式: int = skill_id, dict = {cfg_skill_id, level}
             if isinstance(entry, dict):
                 skill_id = int(entry.get("cfg_skill_id", 0))
                 sk_level = int(entry.get("level", 1))
             else:
                 skill_id = int(entry)
                 sk_level = 1
-            # ★ 最高 10 级（客户端限制）
+            if skill_id not in valid_proto_passives:
+                skill_id = _pick_skill_for_slot(int(cfg["figure"]), int(slot_idx), exclude=used_sk)
+                if isinstance(entry, dict):
+                    entry["cfg_skill_id"] = skill_id
+                else:
+                    awakened[aw_key][slot_idx] = {"cfg_skill_id": skill_id, "level": sk_level}
+            used_sk.add(skill_id)
             sk_level = min(sk_level, 10)
             skills_list.append(_amf3_object([
                 ("cfg_skill_id", _amf3_int(skill_id)),
@@ -1131,6 +1188,20 @@ def _build_generals_list() -> bytes:
     proto_bonuses = config_loader.calc_equip_soul_bonuses(
         items, role.get("soul_bag_list", role.get("souls", [])), role.get("general_souls", {}), True, proto_fig_val, proto_ids
     )
+    tb = _calc_talent_bonuses(role)
+    pb_pet = _calc_pet_bonuses_for_proto(role)
+    for tk in ("hp", "physical_attack", "spell_attack", "physical_defence", "spell_defence", "speed", "hit", "dodge", "critic", "critic_resist", "physical_penerate", "spell_penerate", "parry_penerate"):
+        proto_bonuses[tk] = proto_bonuses.get(tk, 0) + tb.get(tk, 0) + pb_pet.get(tk, 0)
+    proto_combined = {
+        "hp": proto_stats["hp"] + proto_bonuses["hp"],
+        "hp_max": proto_stats["hp_max"] + proto_bonuses["hp"],
+        "physical_attack": proto_stats["physical_attack"] + proto_bonuses["physical_attack"],
+        "physical_defence": proto_stats["physical_defence"] + proto_bonuses["physical_defence"],
+        "spell_attack": proto_stats["spell_attack"] + proto_bonuses["spell_attack"],
+        "spell_defence": proto_stats["spell_defence"] + proto_bonuses["spell_defence"],
+        "speed": proto_stats["speed"] + proto_bonuses["speed"],
+    }
+    config_loader.apply_pct_shell_bonuses(proto_combined, proto_bonuses.get("pct_bonuses", {}))
     proto_soul_slots = proto_bonuses["soul_slots"]
 
     # 严格按照从 libOnePiece.so (0x403c54) 逆向出的所有 80+ 字段下发，彻底杜绝栈内存野指针
@@ -1141,7 +1212,7 @@ def _build_generals_list() -> bytes:
         ("cfg_general_id",    _amf3_int(cfg["cfg_id"])),
         ("is_role",           _amf3_bool(True)),
         ("have_inherited",    _amf3_bool(False)),
-        ("marole",            _amf3_int(1)),
+        ("marole",            _amf3_int(50 + int(proto_bonuses.get("marole", 0)))),
         ("name",              _amf3_string(role.get("name", "妮可罗宾"))),
         ("job",               _amf3_int(cfg["job"])),
         ("level",             _amf3_int(role_lvl)),
@@ -1185,21 +1256,21 @@ def _build_generals_list() -> bytes:
         ("temp_int_grow_add", _amf3_int(int(role.get("temp_int_grow_add", 0)))),
 
         # 体力与生命 (int)
-        ("health_point",      _amf3_int(proto_stats["hp"] + proto_bonuses["hp"])),
-        ("health_point_max",  _amf3_int(proto_stats["hp_max"] + proto_bonuses["hp"])),
+        ("health_point",      _amf3_int(proto_combined["hp"])),
+        ("health_point_max",  _amf3_int(proto_combined["hp_max"])),
 
         # 攻防属性 (int)
-        ("physical_attack",   _amf3_int(proto_stats["physical_attack"] + proto_bonuses["physical_attack"])),
-        ("physical_defence",  _amf3_int(proto_stats["physical_defence"] + proto_bonuses["physical_defence"])),
-        ("spell_attack",      _amf3_int(proto_stats["spell_attack"] + proto_bonuses["spell_attack"])),
-        ("spell_defence",     _amf3_int(proto_stats["spell_defence"] + proto_bonuses["spell_defence"])),
+        ("physical_attack",   _amf3_int(proto_combined["physical_attack"])),
+        ("physical_defence",  _amf3_int(proto_combined["physical_defence"])),
+        ("spell_attack",      _amf3_int(proto_combined["spell_attack"])),
+        ("spell_defence",     _amf3_int(proto_combined["spell_defence"])),
 
         # 战斗命中/闪避/暴击/速度 (int)
-        ("hit",               _amf3_int(100 + proto_bonuses["hit"])),       # 10.0% + equip/soul
-        ("dodge",             _amf3_int(50 + proto_bonuses["dodge"])),      # 5.0% + equip/soul
-        ("critic",            _amf3_int(160 + proto_bonuses["critic"])),    # 16.0% + equip/soul
+        ("hit",               _amf3_int(100 + proto_bonuses["hit"])),       # 10.0% + equip/shell/suit/soul
+        ("dodge",             _amf3_int(50 + proto_bonuses["dodge"])),      # 5.0% + equip/shell/suit/soul
+        ("critic",            _amf3_int(160 + proto_bonuses["critic"])),    # 16.0% + equip/shell/suit/soul
         ("critic_resist",     _amf3_int(proto_bonuses["critic_resist"])),
-        ("speed",             _amf3_int(proto_stats["speed"] + proto_bonuses["speed"])),
+        ("speed",             _amf3_int(proto_combined["speed"])),
 
         # 破防/减伤/格挡 (注意字段名必须是 parray)
         ("physical_penerate", _amf3_int(proto_bonuses["physical_penerate"])),
@@ -1225,10 +1296,10 @@ def _build_generals_list() -> bytes:
         ("amulet_haki",       _amf3_int(0)),
         ("misc_haki",         _amf3_int(0)),
 
-        # 评分体系 (int 0)
+        # 评分体系 (含贝壳 gem_score & 套装 suit_score)
         ("equip_score",       _amf3_int(proto_bonuses["equip_score"])),
-        ("gem_score",         _amf3_int(0)),
-        ("suit_score",        _amf3_int(0)),
+        ("gem_score",         _amf3_int(proto_bonuses.get("gem_score", 0))),
+        ("suit_score",        _amf3_int(proto_bonuses.get("suit_score", 0))),
         ("soul_score",        _amf3_int(proto_bonuses["soul_score"])),
         ("ship_score",        _amf3_int(0)),
         ("talent_score",      _amf3_int(0)),
@@ -1265,6 +1336,65 @@ def _build_generals_list() -> bytes:
     return _amf3_array(generals_all)
 
 
+def _calc_companion_skill_points(role: dict, gid: int, level: int) -> int:
+    """Wiki rule: Crew passive skill points scale by level (1 base + 1 per 5 levels), minus spent points."""
+    lvl = max(1, int(level or 1))
+    total_pts = 1 + (lvl // 5)
+    awakened = role.get("awakened_skills", {})
+    slots = awakened.get(str(gid), {})
+    spent = 0
+    if isinstance(slots, dict):
+        for entry in slots.values():
+            if isinstance(entry, dict):
+                spent += max(1, int(entry.get("level", 1) or 1))
+            else:
+                spent += 1
+    return max(0, total_pts - spent)
+
+
+def _calc_pet_bonuses_for_proto(role: dict) -> dict:
+    """Compute prepared Guardian Beast stat conversion added to the Protagonist (cfg_pet params + grow)."""
+    res = {
+        "hp": 0, "physical_attack": 0, "physical_defence": 0,
+        "spell_attack": 0, "spell_defence": 0, "speed": 0, "critic": 0, "hit": 0,
+    }
+    pets = role.get("pets", [])
+    prep = next((p for p in pets if int(p.get("prepared", 0) or 0) == 1), None)
+    if not prep or not int(prep.get("is_birth", 1)):
+        return res
+    cfg_pid = int(prep.get("cfg_pet_id", 1) or 1)
+    lvl = max(1, int(prep.get("level", 1) or 1))
+    rebirth = int(prep.get("rebirth", 0) or 0)
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM cfg_pet WHERE cfg_pet_id = ?", (cfg_pid,)).fetchone()
+        conn.close()
+    except Exception:
+        row = None
+    if row:
+        sg = float(prep.get("str_grow", row["str_grow"]) or 500) / 100.0
+        ag = float(prep.get("agi_grow", row["agi_grow"]) or 500) / 100.0
+        stg = float(prep.get("sta_grow", row["sta_grow"]) or 500) / 100.0
+        ig = float(prep.get("int_grow", row["int_grow"]) or 500) / 100.0
+        lg = float(prep.get("luc_grow", row["luc_grow"]) or 500) / 100.0
+        eff_lvl = lvl + rebirth * 20
+        p_str = (float(row["strength"] or 500) / 100.0) + eff_lvl * sg * 0.1
+        p_agi = (float(row["agility"] or 500) / 100.0) + eff_lvl * ag * 0.1
+        p_sta = (float(row["stamina"] or 500) / 100.0) + eff_lvl * stg * 0.1
+        p_int = (float(row["intellect"] or 500) / 100.0) + eff_lvl * ig * 0.1
+        p_luc = (float(row["luck"] or 500) / 100.0) + eff_lvl * lg * 0.1
+        res["hp"] = int(round(p_sta * float(row["hp_param"] or 12.0)))
+        res["physical_attack"] = int(round(p_str * float(row["phy_atk_param"] or 5.5)))
+        res["physical_defence"] = int(round(p_sta * float(row["phy_def_param"] or 5.5)))
+        res["spell_attack"] = int(round(p_int * float(row["spe_atk_param"] or 5.5)))
+        res["spell_defence"] = int(round(p_int * float(row["spe_def_param"] or 5.5)))
+        res["speed"] = int(round(p_agi * float(row["speed_param"] or 2.0)))
+        res["critic"] = int(round(p_luc * float(row["critc_param"] or 0.2)))
+        res["hit"] = int(round(p_luc * float(row["hit_param"] or 0.2)))
+    return res
+
+
 def _make_companion_general_amf3(g: dict) -> bytes:
     role = _get_role()
     gid = int(g.get("general_id", 1002))
@@ -1293,24 +1423,36 @@ def _make_companion_general_amf3(g: dict) -> bytes:
         ("level",        _amf3_int(1)),
     ])
 
-    # 动态组装伙伴副技能/被动技能槽
+    # 动态组装伙伴副技能/被动技能槽 (严格匹配伙伴对应职业且为已开启的被动技能，自动纠正错位/跨职业技能)
     skills_list = [skill_elem]
     awakened = role.get("awakened_skills", {})
     aw_key = str(gid)
-    if aw_key in awakened:
-        for slot_idx, entry in sorted(awakened[aw_key].items()):
+    if aw_key in awakened and isinstance(awakened[aw_key], dict):
+        valid_passive_list = _get_valid_job_passives(job, starter_skill_id)
+        valid_passive_set = set(valid_passive_list)
+        cleaned_slots = {}
+        used_comp_sk = {int(starter_skill_id)}
+        for slot_idx, entry in sorted(awakened[aw_key].items(), key=lambda x: str(x[0])):
             if isinstance(entry, dict):
                 skill_id = int(entry.get("cfg_skill_id", 0))
                 sk_level = int(entry.get("level", 1))
             else:
                 skill_id = int(entry)
                 sk_level = 1
-            sk_level = min(sk_level, 10)
+            if valid_passive_set and skill_id not in valid_passive_set:
+                skill_id = _pick_skill_for_slot(gid, int(slot_idx), exclude=used_comp_sk)
+            if skill_id <= 0:
+                continue
+            used_comp_sk.add(skill_id)
+            sk_level = max(1, min(sk_level, 10))
+            cleaned_slots[str(slot_idx)] = {"cfg_skill_id": skill_id, "level": sk_level}
             skills_list.append(_amf3_object([
                 ("cfg_skill_id", _amf3_int(skill_id)),
                 ("idx",          _amf3_int(int(slot_idx))),
                 ("level",        _amf3_int(sk_level)),
             ]))
+        if cleaned_slots != awakened[aw_key]:
+            awakened[aw_key] = cleaned_slots
 
     # 动态根据当前实际穿戴的装备，同步伙伴身上的装备槽位
     items = _get_player_items()
@@ -1326,7 +1468,21 @@ def _make_companion_general_amf3(g: dict) -> bytes:
     c_bonuses = config_loader.calc_equip_soul_bonuses(
         items, role.get("soul_bag_list", role.get("souls", [])), role.get("general_souls", {}), False, gid, set()
     )
+    tb_c = _calc_talent_bonuses(role)
+    for tk in ("hp", "physical_attack", "spell_attack", "physical_defence", "spell_defence", "speed", "hit", "critic", "critic_resist", "physical_penerate", "spell_penerate", "parry_penerate"):
+        c_bonuses[tk] = c_bonuses.get(tk, 0) + tb_c.get(tk, 0)
+    c_combined = {
+        "hp": c_stats["hp"] + c_bonuses["hp"],
+        "hp_max": c_stats["hp_max"] + c_bonuses["hp"],
+        "physical_attack": c_stats["physical_attack"] + c_bonuses["physical_attack"],
+        "physical_defence": c_stats["physical_defence"] + c_bonuses["physical_defence"],
+        "spell_attack": c_stats["spell_attack"] + c_bonuses["spell_attack"],
+        "spell_defence": c_stats["spell_defence"] + c_bonuses["spell_defence"],
+        "speed": c_stats["speed"] + c_bonuses["speed"],
+    }
+    config_loader.apply_pct_shell_bonuses(c_combined, c_bonuses.get("pct_bonuses", {}))
     c_soul_slots = c_bonuses["soul_slots"]
+    c_skill_pt = _calc_companion_skill_points(role, gid, level)
 
     return _amf3_object([
         ("id",                _amf3_int(gid)),
@@ -1334,7 +1490,7 @@ def _make_companion_general_amf3(g: dict) -> bytes:
         ("cfg_general_id",    _amf3_int(cfg_id)),
         ("is_role",           _amf3_bool(False)),
         ("have_inherited",    _amf3_bool(False)),
-        ("marole",            _amf3_int(0)),
+        ("marole",            _amf3_int(50 + int(c_bonuses.get("marole", 0)))),
         ("name",              _amf3_string(name)),
         ("job",               _amf3_int(job)),
         ("level",             _amf3_int(level)),
@@ -1342,7 +1498,7 @@ def _make_companion_general_amf3(g: dict) -> bytes:
         ("face",              _amf3_int(fig)),
         ("quality",           _amf3_int(qual)),
         ("experience",        _amf3_int(exp)),
-        ("skill_point",       _amf3_int(0)),
+        ("skill_point",       _amf3_int(c_skill_pt)),
         ("skills",            _amf3_array(skills_list)),
         ("strength",          _amf3_double(float(c_stats["strength"]))),
         ("agility",           _amf3_double(float(c_stats["agility"]))),
@@ -1374,13 +1530,13 @@ def _make_companion_general_amf3(g: dict) -> bytes:
         ("temp_sta_grow_add", _amf3_int(int(g.get("temp_sta_grow_add", 0)))),
         ("temp_int_grow_add", _amf3_int(int(g.get("temp_int_grow_add", 0)))),
 
-        ("health_point",      _amf3_int(c_stats["hp"] + c_bonuses["hp"])),
-        ("health_point_max",  _amf3_int(c_stats["hp_max"] + c_bonuses["hp"])),
-        ("physical_attack",   _amf3_int(c_stats["physical_attack"] + c_bonuses["physical_attack"])),
-        ("physical_defence",  _amf3_int(c_stats["physical_defence"] + c_bonuses["physical_defence"])),
-        ("spell_attack",      _amf3_int(c_stats["spell_attack"] + c_bonuses["spell_attack"])),
-        ("spell_defence",     _amf3_int(c_stats["spell_defence"] + c_bonuses["spell_defence"])),
-        ("speed",             _amf3_int(c_stats["speed"] + c_bonuses["speed"])),
+        ("health_point",      _amf3_int(c_combined["hp"])),
+        ("health_point_max",  _amf3_int(c_combined["hp_max"])),
+        ("physical_attack",   _amf3_int(c_combined["physical_attack"])),
+        ("physical_defence",  _amf3_int(c_combined["physical_defence"])),
+        ("spell_attack",      _amf3_int(c_combined["spell_attack"])),
+        ("spell_defence",     _amf3_int(c_combined["spell_defence"])),
+        ("speed",             _amf3_int(c_combined["speed"])),
         ("hit",               _amf3_int(100 + c_bonuses["hit"])),
         ("dodge",             _amf3_int(10 + c_bonuses["dodge"])),
         ("critic",            _amf3_int(15 + c_bonuses["critic"])),
@@ -1410,8 +1566,8 @@ def _make_companion_general_amf3(g: dict) -> bytes:
         ("amulet_haki",       _amf3_int(0)),
         ("misc_haki",         _amf3_int(0)),
         ("equip_score",       _amf3_int(c_bonuses["equip_score"])),
-        ("gem_score",         _amf3_int(0)),
-        ("suit_score",        _amf3_int(0)),
+        ("gem_score",         _amf3_int(c_bonuses.get("gem_score", 0))),
+        ("suit_score",        _amf3_int(c_bonuses.get("suit_score", 0))),
         ("soul_score",        _amf3_int(c_bonuses["soul_score"])),
         ("ship_score",        _amf3_int(0)),
         ("talent_score",      _amf3_int(0)),
@@ -2204,84 +2360,117 @@ def _build_scenecheck_response(correlation_id: str) -> bytes:
 # DB_PATH is provided by config_loader (pointing to offline-server/onepiece.db)
 
 
-def _pick_skill_for_slot(general_id: int, slot_idx: int, exclude: set = None) -> int:
-    """Pick a cfg_skill_id for a general's skill slot (2 or 3).
-    
-    Randomized from candidate pool matching the general's job, avoiding equipped skills.
-    Only type=0 (passive skills) with rank=1 and is_open=1 are selected.
-    """
-    exclude = set(exclude) if exclude else set()
-    job = None
-    starter_skill = None
-    if general_id in PROTAGONIST_CONFIG:
-        job = PROTAGONIST_CONFIG[general_id].get("job")
-        starter_skill = PROTAGONIST_CONFIG[general_id].get("skill", 0)
-    if job is None:
-        try:
-            c = sqlite3.connect(DB_PATH).cursor()
-            c.execute("SELECT job, cfg_skill_id FROM cfg_general WHERE cfg_general_id=?", (general_id,))
-            row = c.fetchone()
-            if row:
-                job, starter_skill = row
-            c.close()
-        except Exception:
-            pass
-    if job is not None and job < 100:
-        job = 10000 + job
-    if job is None:
-        job = 10001
+JOB_SKILL_PREFIX = {10001: 11, 10002: 12, 10003: 13, 10004: 14}
 
+
+def _normalize_job_id(job: Any) -> int:
     try:
-        c = sqlite3.connect(DB_PATH).cursor()
-        c.execute("SELECT cfg_skill_id FROM cfg_skill WHERE job=? AND type=0 AND rank=1 AND is_open=1 ORDER BY cfg_skill_id", (job,))
-        all_candidates = [r[0] for r in c.fetchall()]
-        if not all_candidates:
-            c.execute("SELECT cfg_skill_id FROM cfg_skill WHERE type=0 AND rank=1 AND is_open=1 ORDER BY cfg_skill_id")
-            all_candidates = [r[0] for r in c.fetchall()]
-        c.close()
-        available = [s for s in all_candidates if s not in exclude and s != starter_skill]
-        if not available:
-            available = [s for s in all_candidates if s not in exclude]
-        if not available:
-            available = all_candidates
-        if available:
-            import random
-            return random.choice(available)
+        j = int(job or 10001)
+    except Exception:
+        return 10001
+    if 1 <= j <= 4:
+        j += 10000
+    return j if j in JOB_SKILL_PREFIX else 10001
+
+
+def _resolve_general_job_and_starter(general_id: int) -> tuple[int, int]:
+    """Resolve (job, starter_skill) checking active protagonist & recruited generals BEFORE PROTAGONIST_CONFIG."""
+    gid = int(general_id or 0)
+    role = _get_role()
+    pfig = _get_proto_figure(role)
+    pcfg = PROTAGONIST_CONFIG.get(pfig)
+    if pcfg and gid in (pfig, int(pcfg.get("cfg_id", 0))):
+        return _normalize_job_id(pcfg.get("job")), int(pcfg.get("skill", 0) or 0)
+    for g in role.get("generals", []):
+        if isinstance(g, dict) and gid in (int(g.get("general_id", 0) or 0), int(g.get("cfg_general_id", 0) or 0)):
+            return _normalize_job_id(g.get("job")), int(g.get("skill", 0) or 0)
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        row = conn.execute("SELECT job, cfg_skill_id FROM cfg_general WHERE cfg_general_id=?", (gid,)).fetchone()
+        conn.close()
+        if row:
+            return _normalize_job_id(row[0]), int(row[1] or 0)
     except Exception:
         pass
-    return starter_skill or 11005
+    if gid in PROTAGONIST_CONFIG:
+        cfg = PROTAGONIST_CONFIG[gid]
+        return _normalize_job_id(cfg.get("job")), int(cfg.get("skill", 0) or 0)
+    return 10001, 0
+
+
+def _get_valid_job_passives(job: int, starter_skill: int = 0) -> list[int]:
+    """Return all open non-pet passive rank-1 skills strictly belonging to job."""
+    norm_job = _normalize_job_id(job)
+    prefix = JOB_SKILL_PREFIX.get(norm_job, 11)
+    lo, hi = prefix * 1000, prefix * 1000 + 999
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        rows = conn.execute(
+            "SELECT cfg_skill_id FROM cfg_skill "
+            "WHERE need_cast=0 AND is_open=1 AND COALESCE(is_pet,0)=0 AND rank=1 "
+            "AND (job=? OR (job=0 AND cfg_skill_id BETWEEN ? AND ?)) "
+            "AND cfg_skill_id!=? "
+            "ORDER BY (CASE WHEN job=? THEN 0 ELSE 1 END), cfg_skill_id",
+            (norm_job, lo, hi, int(starter_skill or 0), norm_job),
+        ).fetchall()
+        conn.close()
+        return [int(r[0]) for r in rows]
+    except Exception:
+        return []
+
+
+def _pick_skill_for_slot(general_id: int, slot_idx: int, exclude: set = None) -> int:
+    """Pick a cfg_skill_id for a general's skill slot (2 or 3) strictly matching general's job."""
+    exclude = {int(x) for x in exclude} if exclude else set()
+    job, starter_skill = _resolve_general_job_and_starter(general_id)
+    all_candidates = _get_valid_job_passives(job, starter_skill)
+    available = [s for s in all_candidates if s not in exclude]
+    if not available:
+        available = all_candidates
+    if available:
+        import random
+        return random.choice(available)
+    fallback_map = {10001: 11021, 10002: 12036, 10003: 13051, 10004: 14071}
+    return fallback_map.get(job, 11021)
 
 
 def _build_passive_candidates() -> bytes:
-    """每个 general 的 job 对应的6个被动技能候选列表 — 客户端选技能面板用。"""
+    """每个主角与招募船员按各自职业匹配的纯被动技能候选列表。"""
     role = _get_role()
-    general_ids = list(PROTAGONIST_CONFIG.keys())
+    seen_targets: set[int] = set()
+    target_specs: list[tuple[int, int, int]] = []
+    for gid, cfg in PROTAGONIST_CONFIG.items():
+        for cand_id in (gid, cfg.get("cfg_id")):
+            igid = int(cand_id or 0)
+            if igid > 0 and igid not in seen_targets:
+                seen_targets.add(igid)
+                target_specs.append((igid, _normalize_job_id(cfg.get("job")), int(cfg.get("skill", 0) or 0)))
+    for g in role.get("generals", []):
+        if not isinstance(g, dict):
+            continue
+        for key_name in ("general_id", "cfg_general_id"):
+            gid_val = int(g.get(key_name, 0) or 0)
+            if gid_val > 0 and gid_val not in seen_targets:
+                seen_targets.add(gid_val)
+                j_val, st_val = _resolve_general_job_and_starter(gid_val)
+                target_specs.append((gid_val, j_val, st_val))
 
     items = []
     try:
         conn = sqlite3.connect(DB_PATH)
         cur = conn.cursor()
-        for gid in general_ids:
-            cfg = PROTAGONIST_CONFIG[gid]
-            job = cfg.get("job")
-            starter = cfg.get("skill", 0)
-            cur.execute("SELECT cfg_skill_id FROM cfg_skill WHERE job=? AND cfg_skill_id!=? AND rank=1 ORDER BY cfg_skill_id", (job, starter or 0))
-            all_ids = [r[0] for r in cur.fetchall()]
-            passive_ids = all_ids[-6:] if len(all_ids) >= 6 else all_ids
-
+        for gid, job, starter in target_specs:
+            passive_ids = _get_valid_job_passives(job, starter)[:6]
             skill_items = []
             for sid in passive_ids:
-                cur.execute("SELECT name, type, show_type, icon FROM cfg_skill WHERE cfg_skill_id=?", (sid,))
-                row = cur.fetchone()
+                row = cur.execute("SELECT name, type FROM cfg_skill WHERE cfg_skill_id=?", (sid,)).fetchone()
                 sname = row[0] if row else "?"
                 stype = row[1] if row else 0
-                sitem = _amf3_object([
+                skill_items.append(_amf3_object([
                     ("cfg_skill_id", _amf3_int(int(sid))),
                     ("name",         _amf3_string(str(sname))),
                     ("type",         _amf3_int(int(stype))),
-                ])
-                skill_items.append(sitem)
-
+                ]))
             items.append(_amf3_object([
                 ("cfg_general_id", _amf3_int(int(gid))),
                 ("job",            _amf3_int(int(job))),
@@ -2586,11 +2775,20 @@ def _build_camp_by_scene_response(correlation_id: str, scene_id: int = 2001) -> 
 
 
 def _get_camp_army_list(camp_id: int):
-    """Retrieve armies for a given camp from db or fallback list."""
+    """Retrieve armies for a given camp or raid from db or fallback list."""
     armies = []
     try:
         conn = sqlite3.connect(DB_PATH)
-        rows = conn.execute("SELECT cfg_army_id, [order] FROM cfg_army WHERE cfg_camp_id = ? OR CAST(cfg_camp_id AS INT) = ? ORDER BY CAST([order] AS INT)", (camp_id, camp_id)).fetchall()
+        if camp_id >= 3000:
+            rows = conn.execute(
+                "SELECT cfg_army_id, [order] FROM cfg_raid_army WHERE cfg_raid_id = ? ORDER BY CAST([order] AS INT)",
+                (camp_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT cfg_army_id, [order] FROM cfg_army WHERE cfg_camp_id = ? OR CAST(cfg_camp_id AS INT) = ? ORDER BY CAST([order] AS INT)",
+                (camp_id, camp_id),
+            ).fetchall()
         conn.close()
         for r in rows:
             armies.append((int(r[0]), int(r[1])))
@@ -2662,6 +2860,15 @@ def _build_camp_info_response(correlation_id: str, camp_id: int = 1001, error_co
     total_stars = sum(int(camp_stars.get(str(a), 0)) for a, o in army_cfg_list)
     all_cleared = (len(army_cfg_list) > 0 and all(int(camp_stars.get(str(a), 0)) > 0 for a, o in army_cfg_list))
     camp_rewards = role.get("camp_rewards", {})
+    if camp_id >= 3000:
+        claimed_tiers = role.get("raid_reward_claimed_tiers", {})
+        rew1 = bool(claimed_tiers.get(f"{camp_id}_40", False))
+        rew2 = bool(claimed_tiers.get(f"{camp_id}_100", False))
+        rew3 = False
+    else:
+        rew1 = bool(camp_rewards.get(f"{camp_id}_1", 0))
+        rew2 = bool(camp_rewards.get(f"{camp_id}_2", 0))
+        rew3 = bool(camp_rewards.get(f"{camp_id}_3", 0))
     fields = [
         (("current_raid" if camp_id >= 3000 else "current_camp"), _amf3_int(camp_id)),
         ("role_id",         _amf3_int(role["role_id"])),
@@ -2672,9 +2879,9 @@ def _build_camp_info_response(correlation_id: str, camp_id: int = 1001, error_co
         ("can_get_perfect", _amf3_bool(all_cleared)),
         ("copper",          _amf3_double(float(role["copper"]))),
         ("gold",            _amf3_int(role["gold"])),
-        ("get_reward_1",    _amf3_bool(bool(camp_rewards.get(f"{camp_id}_1", 0)))),
-        ("get_reward_2",    _amf3_bool(bool(camp_rewards.get(f"{camp_id}_2", 0)))),
-        ("get_reward_3",    _amf3_bool(bool(camp_rewards.get(f"{camp_id}_3", 0)))),
+        ("get_reward_1",    _amf3_bool(rew1)),
+        ("get_reward_2",    _amf3_bool(rew2)),
+        ("get_reward_3",    _amf3_bool(rew3)),
         ("army_star_list",  _amf3_array(stars)),
         ("raid_score_list", _amf3_array([])),
         ("request_code",    _amf3_int(0)),
@@ -2690,20 +2897,45 @@ def _build_camp_reward_response(correlation_id: str, body: Any = None, operation
     import random
     role = _get_role()
     op_upper = operation.upper()
-    SUIT_BOOKS = [300003, 300004, 300005, 300006, 300007, 300008, 300009, 300010, 300011, 300012, 300013, 300014, 300015, 300016, 300017]
+    # Clean craftable 7-piece set scroll + material pools matching cfg_item_upgrade (excluding uncraftable 300042..300046!)
+    RAID_SCROLL_POOLS = {
+        3001: [300003, 300004, 300005, 300006, 300007, 300008, 300219, 300033, 300038, 300039, 300040, 300041, 300224],  # 40级 雷神7件+材料
+        3002: [300009, 300010, 300011, 300012, 300013, 300014, 300220, 300034, 300038, 300039, 300040, 300041, 300224],  # 60级 疾风7件+材料
+        3003: [300015, 300016, 300017, 300018, 300019, 300020, 300221, 300035, 300038, 300039, 300040, 300041, 300224],  # 80级 海神7件+材料
+        3004: [300021, 300022, 300023, 300024, 300025, 300026, 300222, 300036, 300038, 300039, 300040, 300041, 300224],  # 100级 红莲7件+材料
+        3005: [300027, 300028, 300029, 300030, 300031, 300032, 300223, 300037, 300038, 300039, 300040, 300041, 300224],  # 120级 黑月7件+材料
+        3006: [300027, 300028, 300029, 300030, 300031, 300032, 300223, 300037, 300038, 300039, 300040, 300041, 300224],
+    }
+    RAID_SCROLL_ONLY = {
+        3001: [300003, 300004, 300005, 300006, 300007, 300008, 300219],
+        3002: [300009, 300010, 300011, 300012, 300013, 300014, 300220],
+        3003: [300015, 300016, 300017, 300018, 300019, 300020, 300221],
+        3004: [300021, 300022, 300023, 300024, 300025, 300026, 300222],
+        3005: [300027, 300028, 300029, 300030, 300031, 300032, 300223],
+        3006: [300027, 300028, 300029, 300030, 300031, 300032, 300223],
+    }
+    cur_rid_int = int(role.get("current_raid_id", 3001) or 3001)
+    suit_pool = RAID_SCROLL_POOLS.get(cur_rid_int, RAID_SCROLL_POOLS[3001])
+    scroll_only_pool = RAID_SCROLL_ONLY.get(cur_rid_int, RAID_SCROLL_ONLY[3001])
 
     if "ACQUIRE" in op_upper:
-        item_id = int(role.pop("pending_raid_item", 0) or random.choice(SUIT_BOOKS))
+        tier_key = str(role.pop("pending_raid_tier", "") or "")
+        item_id = int(role.pop("pending_raid_item", 0) or random.choice(scroll_only_pool))
         role["pending_raid_reward"] = False
-        cur_rid = str(role.get("current_raid_id", 3001))
-        role.setdefault("raid_reward_claimed", {})[cur_rid] = True
-        reward_copper = 100000
-        reward_gold = 20
+        cur_rid = str(cur_rid_int)
+        claimed_map = role.setdefault("raid_reward_claimed_tiers", {})
+        if not tier_key:
+            tier_key = "100" if claimed_map.get(f"{cur_rid}_40") else "40"
+        claimed_map[f"{cur_rid}_{tier_key}"] = True
+        if tier_key == "100":
+            role.setdefault("raid_reward_claimed", {})[cur_rid] = True
+        reward_copper = 50000 if tier_key == "40" else 100000
+        reward_gold = 10 if tier_key == "40" else 20
         role["copper"] = min(999999999.0, float(role.get("copper", 100000)) + float(reward_copper))
         role["gold"] = int(role.get("gold", 100000)) + reward_gold
         _add_item_to_bag(item_id, 1)
         _save()
-        print(f"  [CAMP.acquire] Granted item={item_id} copper+{reward_copper} gold+{reward_gold}", flush=True)
+        print(f"  [CAMP.acquire] Granted raid={cur_rid} tier={tier_key}% item={item_id} copper+{reward_copper} gold+{reward_gold}", flush=True)
         return _make_ack_message(correlation_id, _amf3_object([
             ("error_code",    _amf3_int(-1)),
             ("reward_copper", _amf3_int(reward_copper)),
@@ -2721,28 +2953,73 @@ def _build_camp_reward_response(correlation_id: str, body: Any = None, operation
             camp_id = int(body[2])
         if len(body) > 3 and str(body[3]).isdigit():
             reward_idx = int(body[3])
+    elif isinstance(body, dict):
+        camp_id = int(body.get("3_campId", body.get("campId", 1001)) or 1001)
+        reward_idx = int(body.get("4_idx", body.get("idx", 0)) or 0)
 
-    # Raid card-draw check (raidReward [role, '', 1, 6] or post-acquire campReward [role, '', type, card, 6])
+    # Raid card-draw check: 2 chests ONLY (40% = 1 chest, 100% = 1 chest)
     is_raid_card_check = ("RAIDREWARD" in op_upper) or (camp_id < 1000 and isinstance(body, list) and len(body) >= 4)
-    if is_raid_card_check and not role.get("pending_raid_reward", False):
-        cur_rid = int(role.get("current_raid_id", 3001) or 3001)
-        armies = _get_camp_army_list(cur_rid)
+    if is_raid_card_check:
+        armies = _get_camp_army_list(cur_rid_int)
         cs = role.get("camp_stars", {})
-        all_done = bool(armies) and all(int(cs.get(str(a), 0)) > 0 for a, _ in armies)
-        if all_done and not role.get("raid_reward_claimed", {}).get(str(cur_rid), False):
+        defeated_cnt = sum(1 for a, _ in armies if int(cs.get(str(a), 0)) > 0)
+        pct = (defeated_cnt * 100 // len(armies)) if armies else 0
+        claimed_tiers = role.setdefault("raid_reward_claimed_tiers", {})
+        req_tier = "40" if reward_idx in (1, 5, 40) else ("100" if reward_idx in (2, 6, 100) else "")
+        can_40 = (pct >= 40) and not claimed_tiers.get(f"{cur_rid_int}_40", False)
+        can_100 = (pct >= 100) and not claimed_tiers.get(f"{cur_rid_int}_100", False)
+        chosen_tier = ""
+        if req_tier == "40" and can_40:
+            chosen_tier = "40"
+        elif req_tier == "100" and can_100:
+            chosen_tier = "100"
+        elif not req_tier:
+            chosen_tier = "40" if can_40 else ("100" if can_100 else "")
+        elif req_tier == "40" and not can_40 and can_100 and reward_idx not in (1, 5):
+            chosen_tier = "100"
+
+        if chosen_tier:
             role["pending_raid_reward"] = True
+            role["pending_raid_tier"] = chosen_tier
+            picked_book = random.choice(scroll_only_pool if chosen_tier == "100" else suit_pool)
+            role["pending_raid_item"] = picked_book
+            reward_copper = 50000 if chosen_tier == "40" else 100000
+            reward_gold = 10 if chosen_tier == "40" else 20
             _save()
-        else:
+            print(f"  [RAID.reward] raid={cur_rid_int} pct={pct}% tier={chosen_tier}% rolled item={picked_book}", flush=True)
             return _make_ack_message(correlation_id, _amf3_object([
-                ("error_code", _amf3_int(0)),
-                ("amount",     _amf3_int(0)),
+                ("error_code",           _amf3_int(-1)),
+                ("amount",               _amf3_int(1)),
+                ("jump_wand",            _amf3_int(5)),
+                ("mayget_copper",        _amf3_int(reward_copper)),
+                ("mayget_gold",          _amf3_int(reward_gold)),
+                ("reward_copper",        _amf3_int(reward_copper)),
+                ("reward_gold",          _amf3_int(reward_gold)),
+                ("mayget_item_id",       _amf3_int(picked_book)),
+                ("mayget_item_amount",   _amf3_int(1)),
+                ("mayget_item_id2",      _amf3_int(0)),
+                ("mayget_item_amount2",  _amf3_int(0)),
+                ("mayget_item_jumpwand", _amf3_int(5)),
+                ("item_id",              _amf3_int(picked_book)),
+                ("item_amount",          _amf3_int(1)),
+                ("copper",               _amf3_double(float(role.get("copper", 100000)))),
+                ("gold",                 _amf3_int(int(role.get("gold", 100000)))),
+                ("current_camp",         _amf3_int(cur_rid_int)),
+                ("get_reward_1",         _amf3_bool(bool(claimed_tiers.get(f"{cur_rid_int}_40", False)))),
+                ("get_reward_2",         _amf3_bool(bool(claimed_tiers.get(f"{cur_rid_int}_100", False)))),
+                ("get_reward_3",         _amf3_bool(False)),
             ]))
+        return _make_ack_message(correlation_id, _amf3_object([
+            ("error_code", _amf3_int(0)),
+            ("amount",     _amf3_int(0)),
+        ]))
 
     camp_rewards = role.setdefault("camp_rewards", {})
     reward_copper = 100000
     reward_gold = 20
     jump_wand = 5
-    picked_book = random.choice(SUIT_BOOKS)
+    picked_book = random.choice(suit_pool)
+    picked_book2 = 0
     role["pending_raid_item"] = picked_book
     try:
         conn = sqlite3.connect(DB_PATH)
@@ -2754,19 +3031,19 @@ def _build_camp_reward_response(correlation_id: str, body: Any = None, operation
         if rows and reward_idx > 0 and camp_id >= 1000:
             pick = rows[min(reward_idx - 1, len(rows) - 1)]
             slot_key = f"{camp_id}_{reward_idx}"
+            reward_copper = int(pick[1] or 0)
+            reward_gold = int(pick[2] or 0)
+            jump_wand = int(pick[3] or 0)
+            picked_book = int(pick[4] or 0)
+            picked_book2 = int(pick[5] or 0)
             if not camp_rewards.get(slot_key):
                 camp_rewards[slot_key] = 1
-                reward_copper = int(pick[1] or 100000)
-                reward_gold = int(pick[2] or 20)
-                jump_wand = int(pick[3] or 5)
                 role["copper"] = min(999999999.0, float(role.get("copper", 100000)) + float(reward_copper))
                 role["gold"] = int(role.get("gold", 100000)) + reward_gold
-                for it_id in (pick[4], pick[5]):
+                for it_id in (picked_book, picked_book2):
                     if it_id and int(it_id) > 0:
                         _add_item_to_bag(int(it_id), 1)
-                if pick[4] and int(pick[4]) > 0:
-                    picked_book = int(pick[4])
-                print(f"  [CAMP.reward] Claimed camp={camp_id} slot={reward_idx} items=({pick[4]}, {pick[5]})", flush=True)
+                print(f"  [CAMP.reward] Claimed camp={camp_id} slot={reward_idx} copper={reward_copper} gold={reward_gold} items=({picked_book}, {picked_book2})", flush=True)
     except Exception as e:
         print(f"  [CAMP.reward] err: {e}", flush=True)
     _save()
@@ -2777,13 +3054,15 @@ def _build_camp_reward_response(correlation_id: str, body: Any = None, operation
         ("jump_wand",           _amf3_int(jump_wand)),
         ("mayget_copper",       _amf3_int(reward_copper)),
         ("mayget_gold",         _amf3_int(reward_gold)),
+        ("reward_copper",       _amf3_int(reward_copper)),
+        ("reward_gold",         _amf3_int(reward_gold)),
         ("mayget_item_id",      _amf3_int(picked_book)),
-        ("mayget_item_amount",  _amf3_int(1)),
-        ("mayget_item_id2",     _amf3_int(300053)),
-        ("mayget_item_amount2", _amf3_int(1)),
+        ("mayget_item_amount",  _amf3_int(1 if picked_book > 0 else 0)),
+        ("mayget_item_id2",     _amf3_int(picked_book2)),
+        ("mayget_item_amount2", _amf3_int(1 if picked_book2 > 0 else 0)),
         ("mayget_item_jumpwand",_amf3_int(jump_wand)),
         ("item_id",             _amf3_int(picked_book)),
-        ("item_amount",         _amf3_int(1)),
+        ("item_amount",         _amf3_int(1 if picked_book > 0 else 0)),
         ("copper",              _amf3_double(float(role.get("copper", 100000)))),
         ("gold",                _amf3_int(int(role.get("gold", 100000)))),
         ("current_camp",        _amf3_int(camp_id)),
@@ -2815,18 +3094,25 @@ def _build_camp_elite_response(correlation_id: str) -> bytes:
 
 def _build_raid_check_response(correlation_id: str) -> bytes:
     """Reply to campService.raidCheck matching EnterCopyWarPanel::resolveWars."""
+    role = _get_role()
+    cs = role.get("camp_stars", {})
+    finished_set = set(int(x) for x in role.get("finished_raids", []) if str(x).isdigit())
     mem_raids = []
     for rid in [3001, 3002, 3003, 3004, 3005, 3006]:
+        armies = _get_camp_army_list(rid)
+        if armies and all(int(cs.get(str(a), 0)) > 0 for a, _ in armies):
+            finished_set.add(rid)
         mem_raids.append(_amf3_object([
             ("cfg_raid_id",  _amf3_int(rid)),
             ("count",        _amf3_int(0)),
             ("bonus_count",  _amf3_int(0)),
         ]))
+    role["finished_raids"] = sorted(finished_set)
     fields = [
         ("error_code",        _amf3_int(-1)),
         ("raid_bonus_count",  _amf3_int(3)),
-        ("current_raid_id",   _amf3_int(3001)),
-        ("finished_raids",    _amf3_array([])),
+        ("current_raid_id",   _amf3_int(int(role.get("current_raid_id", 3001) or 3001))),
+        ("finished_raids",    _amf3_array([_amf3_int(r) for r in sorted(finished_set)])),
         ("mem_raid_list",     _amf3_array(mem_raids)),
     ]
     return _make_ack_message(correlation_id, _amf3_object(fields))
@@ -2870,10 +3156,10 @@ def _build_scene_change_response(correlation_id: str, target_scene: int, x: int,
 
     persons = _build_scene_persons(role, target_scene, x, y)
 
-    # Note: error_code and request_code are omitted so OPDataManager keeps m_errorCode=-1,
-    # which enables CMainScene::OnNetPackageEPv to execute bl resetMainScene and load mainscene_<target_scene>.
-    # Including persons ensures OPDataManager::onSceneChange (0x413854) replaces UserInfo+0x330 before resetMainScene.
+    # Include explicit error_code=-1 so OPDataManager::onScene always sees success (fixes first-entry Whitebeard transition)
     fields = [
+
+        ("error_code",    _amf3_int(-1)),
 
         ("scene_id",      _amf3_int(target_scene)),
 
@@ -3179,7 +3465,7 @@ def _get_skill_hit_targets(caster, primary, skill_id, allies, enemies):
         return hits if hits else [primary]
     return [primary]
 
-def _build_battle_result_response(correlation_id: str, camp_id: int, win: bool = True, boss_battle: bool = False) -> bytes:
+def _build_battle_result_response(correlation_id: str, camp_id: int, win: bool = True, boss_battle: bool = False, arena_mode: bool = False) -> bytes:
     """Reply to BATTLE.battle matching OPDataManager::onBattleInfo."""
     role = _get_role()
     wins = role.setdefault("battle_wins", {})
@@ -3333,12 +3619,32 @@ def _build_battle_result_response(correlation_id: str, camp_id: int, win: bool =
 
     proto_lvl = int(role.get("level", 1))
     proto_stats = _calc_general_stats(True, cfg["job"], proto_lvl)
-    proto_hp = proto_stats["hp"]
+    tb_battle = _calc_talent_bonuses(role)
+    b_items = _get_player_items()
+    b_souls = role.get("soul_bag_list", role.get("souls", []))
+    b_gs_map = role.get("general_souls", {})
+    p_pet_b = _calc_pet_bonuses_for_proto(role)
+    p_bonuses = config_loader.calc_equip_soul_bonuses(
+        b_items, b_souls, b_gs_map, True, cfg["cfg_id"], set()
+    )
+    proto_stats["hp"] += tb_battle["hp"] + p_bonuses["hp"] + p_pet_b.get("hp", 0)
+    proto_stats["physical_attack"] += tb_battle["physical_attack"] + p_bonuses["physical_attack"] + p_pet_b.get("physical_attack", 0)
+    proto_stats["physical_defence"] = proto_stats.get("physical_defence", 0) + p_bonuses["physical_defence"] + p_pet_b.get("physical_defence", 0)
+    proto_stats["spell_attack"] += tb_battle["spell_attack"] + p_bonuses["spell_attack"] + p_pet_b.get("spell_attack", 0)
+    proto_stats["spell_defence"] = proto_stats.get("spell_defence", 0) + p_bonuses["spell_defence"] + p_pet_b.get("spell_defence", 0)
+    proto_stats["speed"] += tb_battle["speed"] + p_bonuses["speed"] + p_pet_b.get("speed", 0)
+    proto_stats["hit"] = proto_stats.get("hit", 0) + p_bonuses["hit"] + p_pet_b.get("hit", 0)
+    proto_stats["dodge"] = proto_stats.get("dodge", 0) + p_bonuses["dodge"]
+    proto_stats["critic"] = proto_stats.get("critic", 0) + p_bonuses["critic"] + p_pet_b.get("critic", 0)
+    proto_stats["parray"] = proto_stats.get("parray", 0) + p_bonuses["parray"]
+    config_loader.apply_pct_shell_bonuses(proto_stats, p_bonuses.get("pct_bonuses", {}))
+    proto_hp = max(1, int(proto_stats["hp"]))
+    proto_morale = min(100, 50 + int(p_bonuses.get("marole", 0)))
     atk_gen = _amf3_object([
         ("position",         _amf3_int(proto_pos)),
         ("health_point",     _amf3_int(proto_hp)),
         ("face",             _amf3_int(cfg["face"])),
-        ("morale",           _amf3_int(50)),
+        ("morale",           _amf3_int(proto_morale)),
         ("id",               _amf3_int(cfg["figure"])),
         ("health_point_max", _amf3_int(proto_hp)),
         ("category",         _amf3_int(1)),
@@ -3357,11 +3663,15 @@ def _build_battle_result_response(correlation_id: str, camp_id: int, win: bool =
         "hp_max": proto_hp,
         "face": cfg["face"],
         "name": role["name"],
-        "morale": 50,
+        "morale": proto_morale,
         "skill_id": cfg["skill"],
         "anger_skill_id": cfg["skill"],
         "pa": proto_stats["physical_attack"],
+        "pd": proto_stats.get("physical_defence", 50),
+        "sa": proto_stats.get("spell_attack", 50),
+        "sd": proto_stats.get("spell_defence", 50),
         "speed": proto_stats.get("speed", 100),
+        "crit": proto_stats.get("critic", 0),
     }]
 
     # 构建已招募伙伴的快速查找表
@@ -3412,13 +3722,28 @@ def _build_battle_result_response(correlation_id: str, camp_id: int, win: bool =
             c_job = int(row[5] or 10001)
 
         comp_stats = _calc_general_stats(False, c_cfg_id, c_level)
-        c_hp = comp_stats["hp"]
+        c_bonuses = config_loader.calc_equip_soul_bonuses(
+            b_items, b_souls, b_gs_map, False, c_gid, set()
+        )
+        comp_stats["hp"] += tb_battle["hp"] + c_bonuses["hp"]
+        comp_stats["physical_attack"] += tb_battle["physical_attack"] + c_bonuses["physical_attack"]
+        comp_stats["physical_defence"] = comp_stats.get("physical_defence", 0) + c_bonuses["physical_defence"]
+        comp_stats["spell_attack"] += tb_battle["spell_attack"] + c_bonuses["spell_attack"]
+        comp_stats["spell_defence"] = comp_stats.get("spell_defence", 0) + c_bonuses["spell_defence"]
+        comp_stats["speed"] += tb_battle["speed"] + c_bonuses["speed"]
+        comp_stats["hit"] = comp_stats.get("hit", 0) + c_bonuses["hit"]
+        comp_stats["dodge"] = comp_stats.get("dodge", 0) + c_bonuses["dodge"]
+        comp_stats["critic"] = comp_stats.get("critic", 0) + c_bonuses["critic"]
+        comp_stats["parray"] = comp_stats.get("parray", 0) + c_bonuses["parray"]
+        config_loader.apply_pct_shell_bonuses(comp_stats, c_bonuses.get("pct_bonuses", {}))
+        c_hp = max(1, int(comp_stats["hp"]))
+        c_morale = min(100, 50 + int(c_bonuses.get("marole", 0)))
         c_render_fig = _get_safe_battle_figure(c_fig, job=c_job, quality=c_qual, is_enemy=False, unit_name=c_name, is_companion=True)
         c_gen_obj = _amf3_object([
             ("position",         _amf3_int(pos_num)),
             ("health_point",     _amf3_int(c_hp)),
             ("face",             _amf3_int(c_face)),
-            ("morale",           _amf3_int(50)),
+            ("morale",           _amf3_int(c_morale)),
             ("id",               _amf3_int(c_gid)),
             ("health_point_max", _amf3_int(c_hp)),
             ("category",         _amf3_int(2)),
@@ -3436,30 +3761,59 @@ def _build_battle_result_response(correlation_id: str, camp_id: int, win: bool =
             "hp_max": c_hp,
             "face": c_face,
             "name": c_name,
-            "morale": 50,
+            "morale": c_morale,
             "skill_id": c_skill or 51001,
             "anger_skill_id": c_skill or 51001,
             "pa": comp_stats["physical_attack"],
+            "pd": comp_stats.get("physical_defence", 50),
+            "sa": comp_stats.get("spell_attack", 50),
+            "sd": comp_stats.get("spell_defence", 50),
             "speed": comp_stats.get("speed", 100),
+            "crit": comp_stats.get("critic", 0),
         })
         if len(attack_generals) >= 5:
             break
 
-    # 2. Enemy team (defend_generals) from cfg_army pos1..pos9
+    # 2. Enemy team (defend_generals) prioritizing cfg_army_monster -> cfg_monster.cfg_monster_id
     def_name = "白胡子" if boss_battle else "海贼部队"
     def_face = 10066 if boss_battle else 1001
     def_figure = 10066 if boss_battle else 1001
     army_level = 100 if boss_battle else 1
     battle_bg = 1
     matched_camp_id = 0
-    pos_monsters = [(5, 10066)] if boss_battle else []
+    matched_army_id = camp_id
+    pos_monsters = [(5, 10066, False)] if boss_battle else []
 
-    if not boss_battle:
+    if not boss_battle and arena_mode:
+        # Arena / Warlord duel: synthesize opponent team matching opponent rank/level and safe campbattlebg_1
+        WARLORD_OPPONENTS = {
+            1: ("亚尔丽塔擂主", 35, 10004),
+            2: ("巴基擂主",     49, 10011),
+            3: ("克洛擂主",     69, 10022),
+            4: ("阿龙擂主",     89, 10013),
+            5: ("MR.3擂主",     99, 10101),
+            6: ("路奇擂主",    109, 10033),
+            7: ("莫利亚擂主",  120, 10061),
+        }
+        if int(camp_id) in WARLORD_OPPONENTS:
+            def_name, w_lvl, def_fig_w = WARLORD_OPPONENTS[int(camp_id)]
+            army_level = w_lvl
+            def_face = def_fig_w
+            def_figure = def_fig_w
+            pos_monsters = [(5, def_fig_w, False), (2, 10014, False), (8, 10021, False)]
+        else:
+            army_level = max(10, int(role.get("level", 20) or 20))
+            def_name = f"决斗对手#{camp_id}"
+            def_face = 1002
+            def_figure = 1002
+            pos_monsters = [(5, 1002, False), (2, 10014, False), (8, 10021, False)]
+        battle_bg = 1
+    elif not boss_battle:
         try:
             # 1. Try directly matching army_id or camp_id
             row = cur.execute(
-                "SELECT name, face, figure, level, pos1, pos2, pos3, pos4, pos5, pos6, pos7, pos8, pos9, cfg_camp_id "
-                "FROM cfg_army WHERE cfg_army_id = ? OR cfg_camp_id = ? ORDER BY cfg_army_id ASC LIMIT 1",
+                "SELECT cfg_army_id, name, face, figure, level, pos1, pos2, pos3, pos4, pos5, pos6, pos7, pos8, pos9, cfg_camp_id "
+                "FROM cfg_army WHERE cfg_army_id = ? OR cfg_camp_id = ? ORDER BY CAST(cfg_army_id AS INT) ASC LIMIT 1",
                 (camp_id, camp_id)
             ).fetchone()
 
@@ -3469,13 +3823,65 @@ def _build_battle_result_response(correlation_id: str, camp_id: int, win: bool =
                 if t_row and t_row[0]:
                     target_aid = int(t_row[0])
                     row = cur.execute(
-                        "SELECT name, face, figure, level, pos1, pos2, pos3, pos4, pos5, pos6, pos7, pos8, pos9, cfg_camp_id "
-                        "FROM cfg_army WHERE cfg_army_id = ? OR cfg_camp_id = ? ORDER BY cfg_army_id ASC LIMIT 1",
+                        "SELECT cfg_army_id, name, face, figure, level, pos1, pos2, pos3, pos4, pos5, pos6, pos7, pos8, pos9, cfg_camp_id "
+                        "FROM cfg_army WHERE cfg_army_id = ? OR cfg_camp_id = ? ORDER BY CAST(cfg_army_id AS INT) ASC LIMIT 1",
                         (target_aid, target_aid)
                     ).fetchone()
 
-            # 3. If camp_id is a scene ID (e.g. 2002), find first camp in that scene
+            # 2.5 Check cfg_raid_army if not in cfg_army (raid battle 30101~30620 or raid_id 3001~3006)
+            raid_row = None
             if not row:
+                raid_row = cur.execute(
+                    "SELECT name, face, figure, level, cfg_raid_id, cfg_formation_id, is_elite, cfg_army_id "
+                    "FROM cfg_raid_army WHERE cfg_army_id = ? OR cfg_raid_id = ? ORDER BY CAST([order] AS INT) ASC LIMIT 1",
+                    (camp_id, camp_id)
+                ).fetchone()
+                if raid_row:
+                    def_name = raid_row[0]
+                    def_face = int(raid_row[1] or 10019)
+                    def_figure = int(raid_row[2] or 10019)
+                    army_level = max(1, int(raid_row[3] or 40))
+                    r_id = int(raid_row[4] or 3001)
+                    f_id = int(raid_row[5] or 3)
+                    matched_army_id = int(raid_row[7] or camp_id)
+                    am_raid = cur.execute(
+                        "SELECT position, cfg_monster_id FROM cfg_army_monster WHERE cfg_army_id = ? OR CAST(cfg_army_id AS INT) = ? ORDER BY CAST(position AS INT) ASC",
+                        (str(matched_army_id), matched_army_id)
+                    ).fetchall()
+                    if am_raid:
+                        for ap, amid in am_raid:
+                            if int(amid or 0) > 0:
+                                pos_monsters.append((max(1, min(9, int(ap))), int(amid), True))
+                    else:
+                        RAID_FMTS = {
+                            1: [2, 5, 8],
+                            2: [1, 4, 5, 7],
+                            3: [2, 4, 5, 6],
+                            4: [1, 3, 5, 7, 9],
+                            5: [1, 2, 5, 8],
+                        }
+                        f_slots = RAID_FMTS.get(f_id, [2, 5, 6])
+                        pos_monsters.append((5, def_figure, False))
+                        extra_slots = [s for s in f_slots if s != 5][:3]
+                        if extra_slots:
+                            support_rows = cur.execute(
+                                "SELECT cfg_monster_id FROM cfg_monster WHERE abs(level - ?) <= 8 ORDER BY abs(level - ?) ASC, cfg_monster_id ASC LIMIT 12",
+                                (army_level, army_level)
+                            ).fetchall()
+                            sup_mids = [int(sr[0]) for sr in support_rows if sr[0]]
+                            for idx_s, sl in enumerate(extra_slots):
+                                if sup_mids:
+                                    pos_monsters.append((sl, sup_mids[idx_s % len(sup_mids)], True))
+                                else:
+                                    pos_monsters.append((sl, 10061, False))
+                    rbg = cur.execute("SELECT battle_background FROM cfg_raid WHERE cfg_raid_id = ?", (r_id,)).fetchone()
+                    if rbg and str(rbg[0]).isdigit():
+                        bg_val = int(rbg[0])
+                        if 1 <= bg_val <= 13:
+                            battle_bg = bg_val
+
+            # 3. If camp_id is a scene ID (e.g. 2002), find first camp in that scene
+            if not row and not raid_row:
                 c_row = cur.execute(
                     "SELECT cfg_camp_id FROM cfg_camp WHERE scene_id = ? OR CAST(scene_id AS INT) = ? ORDER BY cfg_camp_id ASC LIMIT 1",
                     (camp_id, camp_id)
@@ -3483,21 +3889,32 @@ def _build_battle_result_response(correlation_id: str, camp_id: int, win: bool =
                 if c_row and c_row[0]:
                     target_cid = int(c_row[0])
                     row = cur.execute(
-                        "SELECT name, face, figure, level, pos1, pos2, pos3, pos4, pos5, pos6, pos7, pos8, pos9, cfg_camp_id "
-                        "FROM cfg_army WHERE cfg_camp_id = ? ORDER BY cfg_army_id ASC LIMIT 1",
+                        "SELECT cfg_army_id, name, face, figure, level, pos1, pos2, pos3, pos4, pos5, pos6, pos7, pos8, pos9, cfg_camp_id "
+                        "FROM cfg_army WHERE cfg_camp_id = ? ORDER BY CAST(cfg_army_id AS INT) ASC LIMIT 1",
                         (target_cid,)
                     ).fetchone()
 
             if row:
-                def_name = row[0]
-                def_face = int(row[1] or 1001)
-                def_figure = int(row[2] or 1001)
-                army_level = int(row[3] or 1)
-                matched_camp_id = int(row[13] or 0)
-                for p_idx in range(9):
-                    val = str(row[4 + p_idx] or '0')
-                    if val != '0':
-                        pos_monsters.append((p_idx + 1, int(val)))
+                matched_army_id = int(row[0] or camp_id)
+                def_name = row[1]
+                def_face = int(row[2] or 1001)
+                def_figure = int(row[3] or 1001)
+                army_level = int(row[4] or 1)
+                matched_camp_id = int(row[14] or 0)
+                # Prefer exact cfg_army_monster mapping (covers all normal, elite & trial armies)
+                am_rows = cur.execute(
+                    "SELECT position, cfg_monster_id FROM cfg_army_monster WHERE cfg_army_id = ? OR CAST(cfg_army_id AS INT) = ? ORDER BY CAST(position AS INT) ASC",
+                    (str(matched_army_id), matched_army_id)
+                ).fetchall()
+                if am_rows:
+                    for ap, amid in am_rows:
+                        if int(amid or 0) > 0:
+                            pos_monsters.append((max(1, min(9, int(ap))), int(amid), True))
+                else:
+                    for p_idx in range(9):
+                        val = str(row[5 + p_idx] or '0')
+                        if val != '0':
+                            pos_monsters.append((p_idx + 1, int(val), False))
 
             if matched_camp_id > 0:
                 bg_row = cur.execute(
@@ -3511,34 +3928,82 @@ def _build_battle_result_response(correlation_id: str, camp_id: int, win: bool =
         except Exception as e:
             print(f"  [BATTLE] error loading cfg_army: {e}", flush=True)
 
+    # Guarantee at least 1 enemy unit so client never dereferences empty defend_generals
+    if not pos_monsters:
+        pos_monsters = [(5, 10004, False)]
+
     defend_generals = []
     def_units = []
     total_enemy_damage = 0
 
     if pos_monsters:
-        for p_slot, m_fig in pos_monsters:
+        for p_slot, m_key, is_exact_mid in pos_monsters:
             m_name = def_name
-            m_face = m_fig
+            m_face = def_face if is_exact_mid else m_key
+            m_fig = def_figure if is_exact_mid else m_key
             m_hp = 200 + army_level * 30
             m_skill_id = 11003
             m_qual = 1
             m_job = 10001
+            m_pa = 100 + army_level * 12
+            m_sa = 100 + army_level * 12
+            m_pd = 60 + army_level * 8
+            m_sd = 60 + army_level * 8
+            m_spd = 80 + army_level * 3
+            m_crit = 0
 
-            m_pa = 100 + army_level * 10
-            m_spd = 80
-            m_row = cur.execute(
-                "SELECT name, face, figure, level, quality, hp, cast_skill, category, phy_atk, spe_atk, speed FROM cfg_monster WHERE figure = ? ORDER BY abs(level - ?) LIMIT 1",
-                (m_fig, army_level)
-            ).fetchone()
+            m_cols = (
+                "SELECT name, face, figure, level, quality, hp, cast_skill, category, "
+                "phy_atk, phy_def, spe_atk, spe_def, speed, crit, hit, dodge, parray FROM cfg_monster "
+            )
+            m_row = None
+            if is_exact_mid:
+                m_row = cur.execute(m_cols + "WHERE cfg_monster_id = ? LIMIT 1", (m_key,)).fetchone()
+            if not m_row:
+                m_row = cur.execute(
+                    m_cols + "WHERE cfg_monster_id = ? OR (figure = ? AND abs(level - ?) <= 15) ORDER BY (cfg_monster_id = ?) DESC, abs(level - ?) ASC LIMIT 1",
+                    (m_key, m_key, army_level, m_key, army_level)
+                ).fetchone()
+            if not m_row:
+                m_row = cur.execute(
+                    m_cols + "WHERE abs(level - ?) <= 10 ORDER BY abs(level - ?) ASC, hp ASC LIMIT 1",
+                    (army_level, army_level)
+                ).fetchone()
             if m_row:
-                m_name = m_row[0]
-                m_face = int(m_row[1] or m_fig)
+                if not arena_mode:
+                    m_name = m_row[0]
+                    m_face = int(m_row[1] or m_face)
+                    m_fig = int(m_row[2] or m_fig)
+                m_lvl_db = max(1, int(m_row[3] or army_level))
                 m_qual = int(m_row[4] or 1)
-                m_hp = int(m_row[5] or m_hp)
+                db_hp = int(m_row[5] or m_hp)
                 m_skill_id = int(m_row[6] or 11003)
                 m_job = int(m_row[7] or 1)
-                m_pa = max(int(m_row[8] or 0), int(m_row[9] or 0), m_pa)
-                m_spd = int(m_row[10] or 80)
+                db_pa = max(int(m_row[8] or 0), m_pa)
+                db_pd = int(m_row[9] or m_pd)
+                db_sa = max(int(m_row[10] or 0), m_sa)
+                db_sd = int(m_row[11] or m_sd)
+                m_spd = int(m_row[12] or m_spd)
+                m_crit = int(m_row[13] or 0)
+                if not is_exact_mid and abs(m_lvl_db - army_level) > 3:
+                    scale = max(0.3, float(army_level) / float(m_lvl_db))
+                    m_hp = max(300, int(db_hp * scale))
+                    m_pa = max(80, int(db_pa * scale))
+                    m_sa = max(80, int(db_sa * scale))
+                    m_pd = max(50, int(db_pd * scale))
+                    m_sd = max(50, int(db_sd * scale))
+                else:
+                    m_hp = db_hp
+                    m_pa = db_pa
+                    m_sa = db_sa
+                    m_pd = db_pd
+                    m_sd = db_sd
+            elif army_level >= 30:
+                m_hp = army_level * 180
+                m_pa = army_level * 65
+                m_sa = army_level * 65
+                m_pd = army_level * 30
+                m_sd = army_level * 30
 
             m_hp_max = m_hp
             if boss_battle:
@@ -3565,7 +4030,7 @@ def _build_battle_result_response(correlation_id: str, camp_id: int, win: bool =
                 ("category",         _amf3_int(2)),
                 ("figure",           _amf3_int(m_render_fig)),
                 ("level",            _amf3_int(army_level)),
-                ("cfg_general_id",   _amf3_int(100000 + p_slot)),
+                ("cfg_general_id",   _amf3_int(m_key if is_exact_mid else (100000 + p_slot))),
                 ("name",             _amf3_string(m_name)),
                 ("quality",          _amf3_int(m_qual)),
                 ("skill_list",       _amf3_array([_amf3_int(m_skill_id)])),
@@ -3581,7 +4046,11 @@ def _build_battle_result_response(correlation_id: str, camp_id: int, win: bool =
                 "skill_id": m_skill_id,
                 "anger_skill_id": m_skill_id,
                 "pa": m_pa,
+                "sa": m_sa,
+                "pd": m_pd,
+                "sd": m_sd,
                 "speed": m_spd,
+                "crit": m_crit,
             })
     else:
         # Fallback single enemy
@@ -3705,12 +4174,15 @@ def _build_battle_result_response(correlation_id: str, camp_id: int, win: bool =
                 return None, 0
             t_pos, t_side = primary["pos"], opp_side
             hit_targets = _get_skill_hit_targets(actor, primary, action_val, allies, foes) if is_skill else [primary]
-            raw_base = max(50, int(actor.get("pa", 150) * 0.8)) if caster_side == 1 else max(15, int(actor.get("pa", 100) * 0.3))
+            raw_off = max(int(actor.get("pa", 150) or 0), int(actor.get("sa", 0) or 0))
+            use_spell = int(actor.get("sa", 0) or 0) > int(actor.get("pa", 0) or 0)
             floor_dmg = 80 if caster_side == 1 else 15
             last_dmg = floor_dmg
             for tgt in hit_targets:
                 tgt_mor = min(100, tgt.get("morale", 50) + 25)
-                dmg = min(tgt["hp"], max(floor_dmg, int(raw_base * base_m)))
+                tgt_def = int(tgt.get("sd", 0) if use_spell else tgt.get("pd", 0))
+                eff_raw = max(floor_dmg, int((raw_off - tgt_def * 0.35) * (0.85 if caster_side == 1 else 0.35)))
+                dmg = min(tgt["hp"], max(floor_dmg, int(eff_raw * base_m)))
                 tgt["hp"] = max(0, tgt["hp"] - dmg)
                 tgt["morale"] = tgt_mor
                 dealt_to_foes += dmg
@@ -3810,7 +4282,23 @@ def _build_battle_result_response(correlation_id: str, camp_id: int, win: bool =
         role["prestige"] = int(role.get("prestige", 0) or 0) + reward_prestige
 
     if win:
-        camp_stars[str(camp_id)] = max(camp_stars.get(str(camp_id), 0), 3)
+        dead_allies = max(0, len(atk_units) - len(alive_players))
+        earned_stars = 3 if dead_allies == 0 else (2 if dead_allies == 1 else 1)
+        camp_stars[str(camp_id)] = max(camp_stars.get(str(camp_id), 0), earned_stars)
+        passed_camps = role.setdefault("passed_camps", [])
+        if matched_camp_id > 0:
+            try:
+                conn_pc = sqlite3.connect(DB_PATH)
+                last_aid_row = conn_pc.execute(
+                    "SELECT MAX(CAST(cfg_army_id AS INT)) FROM cfg_army WHERE cfg_camp_id = ?",
+                    (matched_camp_id,),
+                ).fetchone()
+                conn_pc.close()
+                if last_aid_row and last_aid_row[0] and int(matched_army_id) >= int(last_aid_row[0]):
+                    if matched_camp_id not in passed_camps:
+                        passed_camps.append(matched_camp_id)
+            except Exception:
+                pass
         if camp_id >= 30000:
             raid_id = 3000 + (camp_id - 30000) // 100
             armies = _get_camp_army_list(raid_id)
@@ -3825,6 +4313,10 @@ def _build_battle_result_response(correlation_id: str, camp_id: int, win: bool =
             army_row = cur_rw.execute("SELECT * FROM cfg_army WHERE cfg_army_id = ?", (camp_id,)).fetchone()
             if not army_row:
                 army_row = cur_rw.execute("SELECT * FROM cfg_army WHERE cfg_camp_id = ? ORDER BY cfg_army_id ASC LIMIT 1", (camp_id,)).fetchone()
+            if not army_row:
+                army_row = cur_rw.execute("SELECT * FROM cfg_raid_army WHERE cfg_army_id = ?", (camp_id,)).fetchone()
+            if not army_row:
+                army_row = cur_rw.execute("SELECT * FROM cfg_raid_army WHERE cfg_raid_id = ? ORDER BY CAST([order] AS INT) ASC LIMIT 1", (camp_id,)).fetchone()
             if boss_battle:
                 reward_experience, reward_exploit, reward_copper = 5000, 200, 50000
                 role["prestige"] = int(role.get("prestige") or 1000) + 200
@@ -3944,26 +4436,28 @@ def _build_battle_result_response(correlation_id: str, camp_id: int, win: bool =
         ("can_skip",          _amf3_bool(True)),
         ("is_skip",           _amf3_int(1)),
         ("speed",             _amf3_int(3)),
-        ("is_npc",            _amf3_bool(True)),
+        ("is_npc",            _amf3_bool(not arena_mode)),
+        ("arena_rank",        _amf3_int(1)),
         ("reward_copper",     _amf3_int(reward_copper)),
         ("reward_experience", _amf3_int(reward_experience)),
         ("reward_exploit",    _amf3_int(reward_exploit)),
         ("prestige",          _amf3_int(reward_prestige if boss_battle else 5)),
         ("role_id",           _amf3_int(role["role_id"])),
-        ("reward_item",       _amf3_array([_amf3_object([("cfg_item_id", _amf3_int(reward_item_1)), ("amount", _amf3_int(reward_item_amt_1))])] if (reward_item_1 > 0 and reward_item_amt_1 > 0) else [])),
+        ("reward_item",       _amf3_int(reward_item_1 if (reward_item_1 > 0 and reward_item_amt_1 > 0) else 0)),
         ("story_word",        _amf3_string("")),
         ("role_rank",         _amf3_int(1)),
-        ("arena_battle",      _amf3_int(0)),
+        ("arena_battle",      _amf3_int(1 if arena_mode else 0)),
         ("copper",            _amf3_double(float(role["copper"]))),
         ("boss_battle",       _amf3_int(1 if boss_battle else 0)),
         ("slave_battle",      _amf3_int(0)),
         ("damage",            _amf3_int(total_enemy_damage)),
-        ("item_amount",       _amf3_int(0)),
+        ("item_amount",       _amf3_int(reward_item_amt_1 if (reward_item_1 > 0 and reward_item_amt_1 > 0) else 0)),
         ("target_name",       _amf3_string(def_name)),
         ("attackScore",       _amf3_int(100)),
     ])
 
     fields = [
+        ("error_code",             _amf3_int(-1)),
         ("copper",                 _amf3_double(float(role["copper"]))),
         ("action_point",           _amf3_int(role["action_point"])),
         ("prepare_data",           prep),
@@ -3975,7 +4469,7 @@ def _build_battle_result_response(correlation_id: str, camp_id: int, win: bool =
         ("battle_id",              _amf3_int(1)),
         ("defend_formation_shape", _amf3_int(1)),
         ("result",                 _amf3_int(1 if win else 2)),
-        ("camp_id",                _amf3_int(camp_id)),
+        ("camp_id",                _amf3_int(battle_bg if arena_mode else camp_id)),
         ("exp",                    _amf3_int(reward_experience if win else 0)),
         ("exploit",                _amf3_int(reward_exploit if win else 0)),
         ("role_exp",               _amf3_int(int(role.get("exp", 0)))),
@@ -4069,6 +4563,18 @@ def _handle_talent_request(operation: str, body: Any, correlation_id: str) -> by
 
     role.setdefault("awakened_talents", {})
     role.setdefault("role_talents", {})
+    # Sanitize invalid keys (like 101/102/100001) so cfg_talent_id 1..16 map stays clean
+    try:
+        conn_clean = sqlite3.connect(DB_PATH)
+        valid_cids = {int(r[0]) for r in conn_clean.execute("SELECT cfg_talent_id FROM cfg_talent")}
+        conn_clean.close()
+        if valid_cids and isinstance(role["awakened_talents"], dict):
+            role["awakened_talents"] = {
+                str(k): int(v) for k, v in role["awakened_talents"].items()
+                if str(k).isdigit() and int(k) in valid_cids
+            }
+    except Exception:
+        pass
 
     talent_id = None
     if isinstance(body, list):
@@ -4096,35 +4602,38 @@ def _handle_talent_request(operation: str, body: Any, correlation_id: str) -> by
                 rt = role["role_talents"]
                 cur_lvl = int(rt.get(str(tid_int), 0))
                 next_lvl = cur_lvl + 1
-                if next_lvl > 10:
+                max_role_lvl = 10
+                req_t, req_l, cost_val = 0, 0, 10000
+                try:
+                    conn = sqlite3.connect(DB_PATH)
+                    rm = conn.execute("SELECT max_level FROM cfg_talent_role WHERE cfg_talent_id = ?", (tid_int,)).fetchone()
+                    if rm and rm[0]:
+                        max_role_lvl = int(rm[0])
+                    row = conn.execute(
+                        "SELECT require_talent, require_level, cost_value FROM cfg_talent_level WHERE cfg_talent_id = ? AND level = ?",
+                        (tid_int, next_lvl),
+                    ).fetchone()
+                    conn.close()
+                    if row:
+                        req_t, req_l, cost_val = int(row[0] or 0), int(row[1] or 0), int(row[2] or 10000)
+                except Exception:
+                    pass
+                cur_req = int(rt.get(str(req_t), 0)) if req_t > 0 else 999
+                cur_prestige = int(role.get("prestige", 0) or 0)
+                if next_lvl > max_role_lvl:
+                    err_code = 0
+                elif req_t > 0 and cur_req < req_l:
+                    err_code = 0
+                elif cur_prestige < cost_val:
                     err_code = 0
                 else:
-                    req_t, req_l, cost_val = 0, 0, 10000
-                    try:
-                        conn = sqlite3.connect(DB_PATH)
-                        row = conn.execute(
-                            "SELECT require_talent, require_level, cost_value FROM cfg_talent_level WHERE cfg_talent_id = ? AND level = ?",
-                            (tid_int, next_lvl),
-                        ).fetchone()
-                        conn.close()
-                        if row:
-                            req_t, req_l, cost_val = int(row[0] or 0), int(row[1] or 0), int(row[2] or 10000)
-                    except Exception:
-                        pass
-                    cur_req = int(rt.get(str(req_t), 0)) if req_t > 0 else 999
-                    cur_copper = float(role.get("copper", 100000) or 0)
-                    if req_t > 0 and cur_req < req_l:
-                        err_code = 0
-                    elif cur_copper < cost_val:
-                        err_code = 0
-                    else:
-                        role["copper"] = max(0.0, cur_copper - float(cost_val))
-                        rt[str(tid_int)] = next_lvl
-                        _record_daily_action(6)
-                        if role.get("current_task") in (100031, 100037):
-                            role["task_completed"] = True
-                        _save()
-                        print(f"  [ROLE_TALENT] Upgraded role talent {tid_int} to level {next_lvl} (cost {cost_val} copper)", flush=True)
+                    role["prestige"] = max(0, cur_prestige - int(cost_val))
+                    rt[str(tid_int)] = next_lvl
+                    _record_daily_action(6)
+                    if role.get("current_task") in (100031, 100037):
+                        role["task_completed"] = True
+                    _save()
+                    print(f"  [ROLE_TALENT] Upgraded role talent {tid_int} to level {next_lvl}/{max_role_lvl} (cost {cost_val} prestige, left={role['prestige']})", flush=True)
             else:
                 ct = role["awakened_talents"]
                 cur_lvl = int(ct.get(str(tid_int), 0))
@@ -4138,16 +4647,23 @@ def _handle_talent_request(operation: str, body: Any, correlation_id: str) -> by
                         cost_exp, max_lvl = int(row[0] or 50), int(row[1] or 130)
                 except Exception:
                     pass
-                if next_lvl <= max_lvl:
+                cur_exploit = int(role.get("exploit", 0) or 0)
+                if next_lvl > max_lvl:
+                    err_code = 0
+                elif cur_exploit < cost_exp:
+                    err_code = 0
+                elif "SPIKE" in op_upper and int(role.get("gold", 0) or 0) < 10:
+                    err_code = 0
+                else:
                     if "SPIKE" in op_upper:
                         _spend_gold(role, 10)
-                    role["exploit"] = max(0, int(role.get("exploit", 1000) or 0) - min(cost_exp, int(role.get("exploit", 0) or 0)))
+                    role["exploit"] = max(0, cur_exploit - cost_exp)
                     ct[str(tid_int)] = next_lvl
                     _record_daily_action(6)
                     if role.get("current_task") in (100031, 100037):
                         role["task_completed"] = True
                     _save()
-                    print(f"  [TALENT] Upgraded crew talent {tid_int} to level {next_lvl}", flush=True)
+                    print(f"  [TALENT] Upgraded crew talent {tid_int} to level {next_lvl}/{max_lvl} (cost {cost_exp} exploit)", flush=True)
         except Exception as e:
             print(f"  [TALENT] Error upgrading talent {talent_id}: {e}", flush=True)
 
@@ -4184,8 +4700,9 @@ def _handle_talent_request(operation: str, body: Any, correlation_id: str) -> by
         ("copper",             _amf3_double(float(role.get("copper", 100000)))),
         ("gold",               _amf3_int(int(role.get("gold", 5000)))),
         ("exploit",            _amf3_int(int(role.get("exploit", 1000)))),
+        ("prestige",           _amf3_int(int(role.get("prestige", 0)))),
         ("talent_cooldown",    _amf3_double(0.0)),
-        ("server_time",        _amf3_double(float(int(time.time())))),
+        ("server_time",        _amf3_double(float(int(time.time() * 1000)))),
         ("talent_list",        _amf3_array(talent_items)),
         ("talents",            _amf3_array(talent_items)),
         ("talent_point",       _amf3_int(int(role.get("skill_point", 5)))),
@@ -4196,9 +4713,10 @@ def _handle_talent_request(operation: str, body: Any, correlation_id: str) -> by
     return _make_ack_message(correlation_id, _amf3_object(resp_fields))
 
 
-def _build_skill_awaken_response(correlation_id: str, gen_id: int, skill_id: int) -> bytes:
+def _build_skill_awaken_response(correlation_id: str, gen_id: int, skill_id: int, error_code: int = -1) -> bytes:
     role = _get_role()
     fields = [
+        ("error_code",         _amf3_int(int(error_code))),
         ("general_id",         _amf3_int(int(gen_id))),
         ("cfg_skill_id",       _amf3_int(int(skill_id))),
         ("skill_point",        _amf3_int(int(role.get("skill_point", 50)))),
@@ -4210,6 +4728,30 @@ def _build_skill_awaken_response(correlation_id: str, gen_id: int, skill_id: int
         ("request_code",       _amf3_int(0)),
     ]
     return _make_ack_message(correlation_id, _amf3_object(fields))
+
+
+def _grant_companion_exp(role: dict, g: dict, exp_amount: int) -> bool:
+    """Add experience to a companion general and process multi-level ups capped by role level."""
+    gain = int(exp_amount or 0)
+    if gain <= 0:
+        return False
+    g["experience"] = int(g.get("experience", g.get("exp", 0)) or 0) + gain
+    g["exp"] = g["experience"]
+    max_lvl = max(1, min(130, int(role.get("level", 1) or 1)))
+    leveled = False
+    try:
+        while int(g.get("level", 1) or 1) < max_lvl:
+            cur_lvl = int(g.get("level", 1) or 1)
+            need = get_exp_need(cur_lvl)
+            if need <= 0 or g["experience"] < need:
+                break
+            g["experience"] -= need
+            g["exp"] = g["experience"]
+            g["level"] = cur_lvl + 1
+            leveled = True
+    except Exception:
+        pass
+    return leveled
 
 
 def _build_training_response(correlation_id: str) -> bytes:
@@ -4226,10 +4768,9 @@ def _build_training_response(correlation_id: str) -> bytes:
             gid = int(train_entry.get("general_id", 0))
             for g in role.get("generals", []):
                 if int(g.get("general_id", 0)) == gid:
-                    g["experience"] = int(g.get("experience", 0)) + add_exp
-                    g["level"] = max(int(g.get("level", 1)), min(role.get("level", 1), int(g.get("level", 1)) + 1))
-                    train_entry["experience"] = g["experience"]
-                    train_entry["level"] = g["level"]
+                    _grant_companion_exp(role, g, add_exp)
+                    train_entry["experience"] = int(g.get("experience", 0))
+                    train_entry["level"] = int(g.get("level", 1))
                     break
             train_entry["training_end"] = 0.0
             t_end = 0.0
@@ -4551,10 +5092,22 @@ def _build_tavern_treat_response(correlation_id: str, body: list = None, is_recr
     star_gen_id = cfg_ids[0]
     star_gen = _build_star_general_object(star_gen_id, 0, 5)
 
-    talent_list = [
-        _amf3_object([("talent_id", _amf3_int(101)), ("level", _amf3_int(1))]),
-        _amf3_object([("talent_id", _amf3_int(102)), ("level", _amf3_int(1))]),
-    ]
+    talent_list = []
+    awakened_t = role.get("awakened_talents", {})
+    try:
+        conn_t = sqlite3.connect(DB_PATH)
+        for r in conn_t.execute("SELECT cfg_talent_id, max_level FROM cfg_talent ORDER BY cfg_talent_id"):
+            tid_t, maxl_t = int(r[0]), int(r[1])
+            lvl_t = int(awakened_t.get(str(tid_t), 0))
+            talent_list.append(_amf3_object([
+                ("cfg_talent_id", _amf3_int(tid_t)),
+                ("talent_id",     _amf3_int(tid_t)),
+                ("level",         _amf3_int(lvl_t)),
+                ("max_level",     _amf3_int(maxl_t)),
+            ]))
+        conn_t.close()
+    except Exception:
+        pass
 
     recruit_dict = [
         ("scene_id",        _amf3_int(res_scene)),
@@ -4934,10 +5487,19 @@ def _reset_daily_state(role: dict, today_str: str | None = None) -> None:
     role["daily_task_progress"] = {}
     role["tax_count_today"] = 0
     role["fish_count"] = 0
+    role["fish_claimed_today"] = []
     role["dock_used_count"] = 0
+    role["dock_left_count"] = 4
+    role["dock_steal_count"] = 5
+    role["dock_refresh_count"] = 3
+    role["arena_reward_date"] = ""
+    role["arena_reward_next_ts"] = 0.0
     role["legion_contribute_today"] = 0
     role["ap_charge"] = 0
-    role["prestige_reward_get"] = False
+    role["pet_train_count"] = 0
+    role["pet_adv_refresh_cnt"] = 0
+    role["prestige_reward_claimed_date"] = ""
+    role["prestige_reward_get"] = True
     role["action_point_reward_get"] = False
 
 
@@ -5224,19 +5786,22 @@ def _handle_daily_task_submit(correlation_id: str, op_name: str = "", body: Any 
 def _handle_daily_prestige_reward(correlation_id: str) -> bytes:
     role = _get_role()
     _ensure_daily_fresh(role)
-    if role.get("prestige_reward_get"):
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    if role.get("prestige_reward_claimed_date") == today_str:
         return _make_ack_message(correlation_id, _amf3_object([
-            ("error_code", _amf3_int(0)),
-            ("prestige",   _amf3_int(int(role.get("prestige", 0)))),
-            ("copper",     _amf3_double(float(role.get("copper", 100000)))),
-            ("gold",       _amf3_int(int(role.get("gold", 100000)))),
+            ("error_code",          _amf3_int(0)),
+            ("prestige",            _amf3_int(int(role.get("prestige", 0)))),
+            ("copper",              _amf3_double(float(role.get("copper", 100000)))),
+            ("gold",                _amf3_int(int(role.get("gold", 100000)))),
+            ("prestige_reward_get", _amf3_bool(False)),
         ]))
     lvl = max(1, int(role.get("level", 1) or 1))
     reward_prestige = 50 + 5 * lvl
     reward_copper = 500 * lvl
     role["prestige"] = int(role.get("prestige", 0) or 0) + reward_prestige
     role["copper"] = min(float(role.get("copper", 100000)) + float(reward_copper), 999999999.0)
-    role["prestige_reward_get"] = True
+    role["prestige_reward_claimed_date"] = today_str
+    role["prestige_reward_get"] = False
     _record_daily_action(18)  # 每日领取悬赏
     _save()
     fields = [
@@ -5246,34 +5811,38 @@ def _handle_daily_prestige_reward(correlation_id: str) -> bytes:
         ("prestige",            _amf3_int(role["prestige"])),
         ("copper",              _amf3_double(float(role["copper"]))),
         ("gold",                _amf3_int(int(role.get("gold", 100000)))),
-        ("prestige_reward_get", _amf3_bool(True)),
+        ("prestige_reward_get", _amf3_bool(False)),
     ]
     return _make_ack_message(correlation_id, _amf3_object(fields))
 
 
 def _handle_action_point_charge(correlation_id: str) -> bytes:
-    """Handle ROLE/ACTIVITY.actionPointCharge: buy +20 action_point for 20 gold (Daily Task #21)."""
+    """Handle ROLE/ACTIVITY.actionPointCharge: buy +20 action_point within VIP limit (Daily Task #21)."""
     role = _get_role()
     _ensure_daily_fresh(role)
-    now_ts = float(int(time.time()))
-    if not _spend_gold(role, 20):
+    now_ms = float(int(time.time())) * 1000.0
+    vip_cfg = config_loader.get_vip_cfg(int(role.get("vip_level", 0) or 0))
+    ap_buy_max = max(1, int(vip_cfg.get("ap_charge", 2) or 2))
+    cur_buy = int(role.get("ap_charge", 0) or 0)
+    if cur_buy >= ap_buy_max or not _spend_gold(role, 20):
         return _make_ack_message(correlation_id, _amf3_object([
             ("error_code",   _amf3_int(0)),
             ("gold",         _amf3_int(int(role.get("gold", 0)))),
             ("action_point", _amf3_int(int(role.get("action_point", 100)))),
-            ("server_time",  _amf3_double(now_ts)),
+            ("ap_charge",    _amf3_int(cur_buy)),
+            ("server_time",  _amf3_double(now_ms)),
         ]))
     role["action_point"] = int(role.get("action_point", 100) or 0) + 20
-    role["ap_charge"] = int(role.get("ap_charge", 0) or 0) + 1
+    role["ap_charge"] = cur_buy + 1
     _record_daily_action(21)  # 每日购买活力
     _save()
-    print(f"  [ACTIONPOINTCHARGE] +20 AP -> {role['action_point']} (ap_charge={role['ap_charge']}, gold={role['gold']})", flush=True)
+    print(f"  [ACTIONPOINTCHARGE] +20 AP -> {role['action_point']} (ap_charge={role['ap_charge']}/{ap_buy_max}, gold={role['gold']})", flush=True)
     return _make_ack_message(correlation_id, _amf3_object([
         ("error_code",   _amf3_int(-1)),
         ("action_point", _amf3_int(role["action_point"])),
         ("ap_charge",    _amf3_int(role["ap_charge"])),
         ("gold",         _amf3_int(int(role.get("gold", 0)))),
-        ("server_time",  _amf3_double(now_ts)),
+        ("server_time",  _amf3_double(now_ms)),
         ("role_data",    _build_role_data()),
     ]))
 
@@ -5287,7 +5856,6 @@ def _handle_reward_action_point(correlation_id: str) -> bytes:
     else:
         role["action_point"] = int(role.get("action_point", 100) or 0) + 25
         role["action_point_reward_get"] = True
-        _record_daily_action(18)
         _save()
         err_code = -1
     return _make_ack_message(correlation_id, _amf3_object([
@@ -5445,8 +6013,12 @@ def _handle_first_pay(correlation_id: str) -> bytes:
         (300057, 5),   # 超级银币卡 x5
         (300049, 4),   # 超级召集令 x4
         (200495, 1),   # 炎灵
-        (200496, 1),   # 圣天使之杖
-        (300085, 5),   # 传说宝箱（衣服） x5
+        (300084, 1),   # 传说宝箱（杖）
+        (300085, 1),   # 传说宝箱（衣服）
+        (300086, 1),   # 传说宝箱（披风）
+        (300087, 1),   # 传说宝箱（鞋子）
+        (300088, 1),   # 传说宝箱（帽子）
+        (300089, 1),   # 传说宝箱（戒指）
     ]
     if not already_claimed:
         role["pay_first"] = True
@@ -5549,8 +6121,8 @@ def _handle_polish_request(operation: str, body: Any, correlation_id: str) -> by
             pass
 
     if "CONFIRM" in operation.upper():
-        # polishConfirm: 0/6 = 维持原属性(keep), 1/5 = 替换属性(replace)
-        if polish_type in (1, 5):
+        # Client CDlgBMPolish: OnBtnweicbtnClick(维持)=1, OnBtntihuanbtnClick(替换)=2
+        if polish_type in (2, 5):
             confirm = True
         else:
             confirm = False
@@ -5679,26 +6251,38 @@ def _handle_polish_request(operation: str, body: Any, correlation_id: str) -> by
 
 
 def _handle_treasure_request(operation: str, body: Any, correlation_id: str) -> bytes:
+    """Handle MANOR.seaChest (海底宝藏): 1=珊瑚丛(1次), 2=沉船(10次), 3=遗迹(50次), 或自定义次数."""
+    import random
     role = _get_role()
     items = _get_player_items()
-    body_dict = {}
+    t_type = 0
+    count = 1
     if isinstance(body, dict):
-        body_dict = body
-    elif isinstance(body, list) and body and isinstance(body[0], dict):
-        body_dict = body[0]
-    elif isinstance(body, list) and len(body) > 3 and isinstance(body[3], int):
-        body_dict = {"anyCount": body[3]}
+        t_type = int(body.get("type", body.get("3_type", 0)) or 0)
+        count = int(body.get("anyCount", body.get("count", body.get("4_count", 0))) or 0)
+    elif isinstance(body, list):
+        if body and isinstance(body[0], dict):
+            t_type = int(body[0].get("type", body[0].get("3_type", 0)) or 0)
+            count = int(body[0].get("anyCount", body[0].get("count", 0)) or 0)
+        else:
+            # 典型参数: [roleId, code, type_or_count] 或 [roleId, code, type, count]
+            v2 = int(body[2]) if len(body) > 2 and str(body[2]).isdigit() else 0
+            v3 = int(body[3]) if len(body) > 3 and str(body[3]).isdigit() else 0
+            if v3 > 0:
+                t_type = v2
+                count = v3
+            elif v2 in (1, 2, 3):
+                t_type = v2
+                count = {1: 1, 2: 10, 3: 50}[v2]
+            elif v2 > 0:
+                count = v2
 
-    count = int(body_dict.get("anyCount", body_dict.get("count", 1)))
-    if count <= 0: count = 1
+    if count <= 0:
+        count = {1: 1, 2: 10, 3: 50}.get(t_type, 1)
+    count = min(200, max(1, count))
 
-    # 寻找宝藏打捞绳 300010
-    rope_item = None
-    for it in items:
-        if it.get("cfg_item_id") == 300010 and it.get("amount", 0) > 0:
-            rope_item = it
-            break
-
+    # 寻找宝藏打捞绳 (300010 或部分配置中 300060)
+    rope_item = next((it for it in items if it.get("cfg_item_id") in (300060, 300010) and it.get("amount", 0) > 0), None)
     ropes_used = 0
     if rope_item:
         ropes_used = min(rope_item["amount"], count)
@@ -5712,49 +6296,50 @@ def _handle_treasure_request(operation: str, body: Any, correlation_id: str) -> 
         role["gold"] = max(0, int(role.get("gold", 0)) - gold_cost)
         _record_daily_action(20)
 
-    # 奖励银币与道具
-    copper_reward = 10000.0 * count
-    role["copper"] = float(role.get("copper", 0)) + copper_reward
+    # 真随机打捞奖池: 1-3级贝壳 / 银币卡 / 经验卡 / 召集令 / 宝箱
+    TREASURE_POOL = [
+        (500001, 20), (500011, 20), (500021, 18), (500031, 18), (500041, 18),
+        (500051, 15), (500061, 15), (500071, 12), (500081, 12), (500091, 10),
+        (500002, 8),  (500012, 8),  (500052, 6),  (500062, 6),
+        (300053, 18), (300054, 10), (300055, 4),
+        (300050, 15), (300051, 8),  (300052, 3),
+        (300047, 10), (300048, 5),  (300049, 2),
+        (300084, 1),  (300085, 1),  (300089, 1),
+    ]
+    pool_ids = [p[0] for p in TREASURE_POOL]
+    pool_weights = [p[1] for p in TREASURE_POOL]
 
-    reward_item_id = 300053
-    found_rew = False
-    for it in items:
-        if it.get("cfg_item_id") == reward_item_id:
-            it["amount"] = it.get("amount", 0) + 2 * count
-            found_rew = True
-            break
-    if not found_rew:
-        new_id = max([it.get("item_id", 1000) for it in items] or [1000]) + 1
-        items.append({
-            "item_id": new_id,
-            "cfg_item_id": reward_item_id,
-            "amount": 2 * count,
-            "level": 1,
-            "star": 0,
-            "rise": 0,
-            "equiped": 0,
-            "general_id": 0,
-            "part": 0
-        })
+    picked_counts: dict[int, int] = {}
+    for cid in random.choices(pool_ids, weights=pool_weights, k=count):
+        picked_counts[cid] = picked_counts.get(cid, 0) + 1
+
+    copper_reward = 5000.0 * count
+    role["copper"] = min(999999999.0, float(role.get("copper", 0)) + copper_reward)
+    for cid, amt in picked_counts.items():
+        _add_item_to_bag(cid, amt)
 
     _record_daily_action(14)
     _save()
-    print(f"  -> MANOR.treasure OK: count={count} ropes_used={ropes_used} gold_cost={gold_cost}", flush=True)
+    first_item_id = next(iter(picked_counts.keys()), 300053)
+    first_item_amt = picked_counts.get(first_item_id, 1)
+    print(f"  -> MANOR.seaChest OK: type={t_type} count={count} unique_items={len(picked_counts)} ropes_used={ropes_used} gold_cost={gold_cost}", flush=True)
 
-    rewards = [_amf3_object([
-        ("cfgItemId",     _amf3_int(reward_item_id)),
-        ("cfgItem_count", _amf3_int(2 * count)),
-        ("amount",        _amf3_int(2 * count)),
-        ("type",          _amf3_int(1)),
-    ])]
+    rewards = [
+        _amf3_object([
+            ("cfgItemId",     _amf3_int(cid)),
+            ("cfgItem_count", _amf3_int(amt)),
+            ("amount",        _amf3_int(amt)),
+            ("type",          _amf3_int(t_type or 1)),
+        ]) for cid, amt in picked_counts.items()
+    ]
     resp_fields = [
         ("status",          _amf3_int(1)),
         ("error_code",      _amf3_int(-1)),
         ("error",           _amf3_int(-1)),
-        ("type",            _amf3_int(int(body_dict.get("type", 0) or 0))),
+        ("type",            _amf3_int(t_type)),
         ("count",           _amf3_int(count)),
-        ("cfgItemId",       _amf3_int(reward_item_id)),
-        ("amount",          _amf3_int(2 * count)),
+        ("cfgItemId",       _amf3_int(first_item_id)),
+        ("amount",          _amf3_int(first_item_amt)),
         ("reward_list",     _amf3_array(rewards)),
         ("copper",          _amf3_double(float(role.get("copper", 0)))),
         ("gold",            _amf3_int(int(role.get("gold", 0)))),
@@ -5770,19 +6355,36 @@ def _handle_treasure_request(operation: str, body: Any, correlation_id: str) -> 
 
 
 def _build_fate_response(correlation_id: str) -> bytes:
-
+    """Reply to FATE.fate matching OPDataManager::opFateData with error_code=-1 (success)."""
+    role = _get_role()
     fields = [
-
-        ("fate_list",    b"\x09\x01\x01"),
-
-        ("request_code", _amf3_int(0)),
-
-        ("error_code",   _amf3_int(0)),
-
+        ("error_code",          _amf3_int(-1)),
+        ("fate_list",           b"\x09\x01\x01"),
+        ("match_stage",         _amf3_int(0)),
+        ("team_start",          _amf3_int(0)),
+        ("boss_start",          _amf3_int(0)),
+        ("hunting_start",       _amf3_int(0)),
+        ("legion_approve",      _amf3_int(0)),
+        ("fate_point",          _amf3_int(int(role.get("fate_point", 0) or 0))),
+        ("daily_count",         _amf3_int(0)),
+        ("message_list",        b"\x09\x01\x01"),
+        ("has_private_message", _amf3_bool(False)),
+        ("action_point",        _amf3_int(int(role.get("action_point", 100) or 100))),
+        ("legion_start",        _amf3_int(0)),
+        ("adult_flag",          _amf3_int(1)),
+        ("war_start",           _amf3_int(0)),
+        ("new_mail",            _amf3_int(0)),
+        ("get_daily_id",        _amf3_int(0)),
+        ("sky_ladder_start",    _amf3_int(0)),
+        ("seabless_valid",      _amf3_int(0)),
+        ("turntable_valid",     _amf3_int(0)),
+        ("gold",                _amf3_int(int(role.get("gold", 5000) or 5000))),
+        ("last_index",          _amf3_int(0)),
+        ("add_list",            b"\x09\x01\x01"),
+        ("add_role_id",         _amf3_int(0)),
+        ("request_code",        _amf3_int(0)),
     ]
-
     body_amf3 = _amf3_object(fields)
-
     return _make_ack_message(correlation_id, body_amf3)
 
 
@@ -5813,24 +6415,64 @@ def _handle_skyladder_or_arena(operation: str, body: Any, correlation_id: str) -
     """Handle SKYLADDER.* and ARENA.* matching onSkyLadderData & supportArenaData."""
     role = _get_role()
     op_upper = operation.upper()
-    now_ts = float(int(time.time()))
+    now_s = float(int(time.time()))
+    now_ms = now_s * 1000.0
     if "ARENA" in op_upper:
+        _ensure_daily_fresh(role)
+        today_str = time.strftime("%Y-%m-%d")
+        cur_rank = max(1, int(role.get("arena_rank", 1) or 1))
+        already_claimed_today = (role.get("arena_reward_date") == today_str)
         if "RANKREWARD" in op_upper:
-            reward_copper = 25000
-            reward_exploit = 500
+            if already_claimed_today:
+                next_ts = float(role.get("arena_reward_next_ts", (now_s + 86400.0) * 1000.0))
+                if next_ts < 1e12:
+                    next_ts *= 1000.0
+                return _make_ack_message(correlation_id, _amf3_object([
+                    ("error_code",        _amf3_int(0)),
+                    ("server_time",       _amf3_double(now_ms)),
+                    ("arena_reward_rank", _amf3_int(0)),
+                    ("get_reward_time",   _amf3_double(next_ts)),
+                ]))
+            reward_copper, reward_exploit, reward_item, item_amount = 2000000, 5000, 300076, 20
+            try:
+                conn_a = sqlite3.connect(DB_PATH)
+                arow = conn_a.execute(
+                    "SELECT reward_copper, reward_exploit, reward_item, item_amount FROM sys_arena_reward "
+                    "WHERE min_rank_step <= ? AND max_rank_step >= ? ORDER BY arena_rank_step LIMIT 1",
+                    (cur_rank, cur_rank),
+                ).fetchone()
+                conn_a.close()
+                if arow:
+                    reward_copper = int(arow[0] or 20000)
+                    reward_exploit = int(arow[1] or 1000)
+                    raw_iid = arow[2]
+                    if isinstance(raw_iid, bytes):
+                        raw_iid = raw_iid.decode("utf-8", "ignore")
+                    reward_item = int(str(raw_iid).strip() or 0)
+                    item_amount = int(arow[3] or 0)
+            except Exception as e:
+                print(f"  [ARENA REWARD] DB err: {e}", flush=True)
             role["copper"] = min(999999999.0, float(role.get("copper", 100000)) + float(reward_copper))
+            role["exploit"] = int(role.get("exploit", 1000) or 1000) + reward_exploit
             role["prestige"] = int(role.get("prestige", 1000) or 1000) + reward_exploit
-            _add_item_to_bag(300053, 1)
+            if reward_item > 0 and item_amount > 0:
+                _add_item_to_bag(reward_item, item_amount)
+            role["arena_reward_date"] = today_str
+            role["arena_reward_next_ts"] = (now_s + 86400.0) * 1000.0
             _save()
+            print(f"  [ARENA REWARD] rank={cur_rank} copper+{reward_copper} exploit+{reward_exploit} item={reward_item}x{item_amount}", flush=True)
             return _make_ack_message(correlation_id, _amf3_object([
-                ("error_code",     _amf3_int(-1)),
-                ("exploit",        _amf3_int(role["prestige"])),
-                ("copper",         _amf3_double(float(role["copper"]))),
-                ("reward_copper",  _amf3_int(reward_copper)),
-                ("reward_exploit", _amf3_int(reward_exploit)),
-                ("reward_item",    _amf3_int(300053)),
-                ("item_amount",    _amf3_int(1)),
-                ("arena_rank",     _amf3_int(1)),
+                ("error_code",        _amf3_int(-1)),
+                ("server_time",       _amf3_double(now_ms)),
+                ("exploit",           _amf3_int(role["exploit"])),
+                ("copper",            _amf3_double(float(role["copper"]))),
+                ("reward_copper",     _amf3_int(reward_copper)),
+                ("reward_exploit",    _amf3_int(reward_exploit)),
+                ("reward_item",       _amf3_int(reward_item)),
+                ("item_amount",       _amf3_int(item_amount)),
+                ("arena_rank",        _amf3_int(cur_rank)),
+                ("arena_reward_rank", _amf3_int(0)),
+                ("get_reward_time",   _amf3_double(role["arena_reward_next_ts"])),
             ]))
         if "BONUSCOUNTCHARGE" in op_upper:
             _spend_gold(role, 10)
@@ -5842,11 +6484,16 @@ def _handle_skyladder_or_arena(operation: str, body: Any, correlation_id: str) -
         elif any(k in op_upper for k in ["BATTLE", "SPIKE", "FIGHT", "APPLY", "CLICK"]):
             if "SPIKE" in op_upper:
                 _spend_gold(role, 5)
+            opp_id = 90001
+            if isinstance(body, list) and len(body) > 2 and str(body[2]).isdigit():
+                opp_id = int(body[2])
+            elif isinstance(body, dict):
+                opp_id = int(body.get("3_targetId", body.get("targetId", 90001)) or 90001)
             role["honor"] = int(role.get("honor", 1000)) + 100
             role["arena_win_count"] = int(role.get("arena_win_count", 0)) + 1
             _record_daily_action(2)
             _save()
-            return _build_battle_result_response(correlation_id, 10101, win=True)
+            return _build_battle_result_response(correlation_id, opp_id, win=True, arena_mode=True)
 
         win_cnt = int(role.get("arena_win_count", 1))
         seed = int(role.get("arena_refresh_seed", 0) or 0)
@@ -5867,10 +6514,13 @@ def _handle_skyladder_or_arena(operation: str, body: Any, correlation_id: str) -
                 ("level",    _amf3_int(max(10, int(role.get("level", 10)) - 2 + i))),
             ]) for i, n in enumerate(names)
         ]
+        next_rw_ts = float(role.get("arena_reward_next_ts", 0.0)) if already_claimed_today else 0.0
+        if 0 < next_rw_ts < 1e12:
+            next_rw_ts *= 1000.0
         fields = [
             ("error_code",            _amf3_int(-1)),
-            ("server_time",           _amf3_double(now_ts)),
-            ("get_reward_time",       _amf3_double(0.0)),
+            ("server_time",           _amf3_double(now_ms)),
+            ("get_reward_time",       _amf3_double(next_rw_ts)),
             ("copper",                _amf3_double(float(role.get("copper", 100000)))),
             ("gold",                  _amf3_int(int(role.get("gold", 100000)))),
             ("arena_battle_cooldown", _amf3_double(0.0)),
@@ -5880,8 +6530,8 @@ def _handle_skyladder_or_arena(operation: str, body: Any, correlation_id: str) -
             ("arena_win_count",       _amf3_int(win_cnt)),
             ("arena_loss_count",      _amf3_int(0)),
             ("arena_win_rate",        _amf3_int(100)),
-            ("arena_rank",            _amf3_int(1)),
-            ("arena_reward_rank",     _amf3_int(1)),
+            ("arena_rank",            _amf3_int(cur_rank)),
+            ("arena_reward_rank",     _amf3_int(0 if already_claimed_today else cur_rank)),
             ("opponent_list",         _amf3_array(opp_list)),
             ("rank_list",             _amf3_array([])),
         ]
@@ -5936,75 +6586,177 @@ def _handle_manor_request(operation: str, body: Any, correlation_id: str) -> byt
     role = _get_role()
     op_name = operation.upper().split(".")[-1]
     now_ts = float(int(time.time()))
+    now_ms = now_ts * 1000.0
 
     if "TAX" in op_name or "COLLECT" in op_name:
-        role["tax_count_today"] = int(role.get("tax_count_today", 0)) + 1
-        role["copper"] = min(999999999.0, float(role.get("copper", 100000)) + 25000.0)
+        _ensure_daily_fresh(role)
+        vip_cfg = config_loader.get_vip_cfg(int(role.get("vip_level", 0) or 0))
+        tax_max = max(1, int(vip_cfg.get("tax_max", 20) or 20))
+        tax_today = int(role.get("tax_count_today", 0) or 0)
+        tax_type = 1
+        if isinstance(body, list) and len(body) >= 3 and str(body[2]).isdigit():
+            tax_type = max(1, int(body[2]))
+        elif isinstance(body, dict):
+            tax_type = max(1, int(body.get("3_type", body.get("type", 1)) or 1))
+        lvl = max(1, int(role.get("level", 1) or 1))
+        tax_money = int((1500 + lvl * 450) * (2 if tax_type >= 2 else 1))
+        gold_cost = 2 * (tax_today + 1) if tax_type >= 2 else 0
+        if tax_today >= tax_max:
+            return _make_ack_message(correlation_id, _amf3_object([
+                ("error_code",      _amf3_int(0)),
+                ("server_time",     _amf3_double(now_ms)),
+                ("tax_left_count",  _amf3_int(0)),
+                ("tax_max_count",   _amf3_int(tax_max)),
+                ("tax_count_today", _amf3_int(tax_today)),
+            ]))
+        if gold_cost > 0 and not _spend_gold(role, gold_cost):
+            return _make_ack_message(correlation_id, _amf3_object([
+                ("error_code",      _amf3_int(0)),
+                ("server_time",     _amf3_double(now_ms)),
+                ("gold",            _amf3_int(int(role.get("gold", 0)))),
+                ("tax_left_count",  _amf3_int(max(0, tax_max - tax_today))),
+                ("tax_max_count",   _amf3_int(tax_max)),
+                ("tax_count_today", _amf3_int(tax_today)),
+            ]))
+        role["tax_count_today"] = tax_today + 1
+        role["copper"] = min(999999999.0, float(role.get("copper", 100000)) + float(tax_money))
         _record_daily_action(1)
         _save()
+        left_cnt = max(0, tax_max - role["tax_count_today"])
+        print(f"  [MANOR.tax] lvl={lvl} type={tax_type} +{tax_money} silver ({role['tax_count_today']}/{tax_max})", flush=True)
+        return _make_ack_message(correlation_id, _amf3_object([
+            ("error_code",      _amf3_int(-1)),
+            ("tax_money",       _amf3_int(tax_money)),
+            ("contribute",      _amf3_int(0)),
+            ("server_time",     _amf3_double(now_ms)),
+            ("copper",          _amf3_double(float(role["copper"]))),
+            ("gold",            _amf3_int(int(role.get("gold", 100000)))),
+            ("tax_left_count",  _amf3_int(left_cnt)),
+            ("tax_max_count",   _amf3_int(tax_max)),
+            ("tax_count_today", _amf3_int(role["tax_count_today"])),
+        ]))
 
     if any(k in op_name for k in ["FARM", "FISH", "HARVEST", "PLANT"]):
-        if any(k in op_name for k in ["FISH", "HARVEST", "PLANT", "WATER"]):
-            role["fish_count"] = int(role.get("fish_count", 0)) + 1
-            role["copper"] = min(999999999.0, float(role.get("copper", 100000)) + 20000.0)
-            _record_daily_action(5)
-            _save()
+        _ensure_daily_fresh(role)
+        max_fish = 6
+        fish_claimed = role.setdefault("fish_claimed_today", [])
+        fish_copper_gain = 0
+        fish_err = -1
+        is_action = any(k in op_name for k in ["FISH", "HARVEST", "PLANT", "WATER"])
+        if is_action:
+            slot_idx = 1
+            if isinstance(body, list) and len(body) > 2 and str(body[2]).isdigit():
+                slot_idx = int(body[2])
+            elif isinstance(body, dict):
+                slot_idx = int(body.get("3_idx", body.get("idx", 1)) or 1)
+            slot_idx = max(1, min(6, slot_idx))
+            if slot_idx in fish_claimed:
+                fish_err = 0  # Each project can only be fished once per day
+            else:
+                fish_claimed.append(slot_idx)
+                role["fish_count"] = len(fish_claimed)
+                fish_copper_gain = 15000 * slot_idx
+                role["copper"] = min(999999999.0, float(role.get("copper", 100000)) + float(fish_copper_gain))
+                _record_daily_action(5)
+                if role.get("current_task") in (110005, 120005):
+                    role["task_completed"] = True
+                _save()
+        cur_fish = len(fish_claimed)
+
         farm_list = [
             _amf3_object([
                 ("idx",          _amf3_int(i)),
-                ("type",         _amf3_int(1)),
-                ("status",       _amf3_int(1)),
+                ("type",         _amf3_int(i)),
+                ("status",       _amf3_int(2 if i in fish_claimed else 0)),
                 ("harvest_time", _amf3_double(0.0)),
-                ("count",        _amf3_int(1)),
-                ("is_finished",  _amf3_bool(True)),
+                ("count",        _amf3_int(0 if i in fish_claimed else 1)),
+                ("is_finished",  _amf3_bool(i in fish_claimed)),
             ]) for i in range(1, 7)
         ]
         fields = [
-            ("error_code",   _amf3_int(-1)),
-            ("harvest",      _amf3_int(1)),
+            ("error_code",   _amf3_int(fish_err)),
+            ("harvest",      _amf3_int(0)),
             ("contribute",   _amf3_int(0)),
-            ("server_time",  _amf3_double(now_ts)),
+            ("server_time",  _amf3_double(now_ms)),
             ("land_count",   _amf3_int(6)),
             ("copper",       _amf3_double(float(role.get("copper", 100000)))),
             ("gold",         _amf3_int(int(role.get("gold", 100000)))),
-            ("fish_count",   _amf3_int(int(role.get("fish_count", 0)))),
-            ("fish_copper",  _amf3_int(20000)),
-            ("max_count",    _amf3_int(10)),
+            ("fish_count",   _amf3_int(cur_fish)),
+            ("fish_copper",  _amf3_int(fish_copper_gain)),
+            ("max_count",    _amf3_int(max_fish)),
             ("action_point", _amf3_int(int(role.get("action_point", 100)))),
             ("farm_list",    _amf3_array(farm_list)),
         ]
         return _make_ack_message(correlation_id, _amf3_object(fields))
 
     if "DOCK" in op_name:
+        import random
+        _ensure_daily_fresh(role)
+        dock_left = max(0, int(role.get("dock_left_count", 4)))
+        dock_steal = max(0, int(role.get("dock_steal_count", 5)))
+        dock_refresh = max(0, int(role.get("dock_refresh_count", 3)))
+        dock_qual = max(1, min(5, int(role.get("dock_quality", 3) or 3)))
+        dock_err = -1
+
         if "STEAL" in op_name or "ROB" in op_name:
+            if dock_steal <= 0:
+                return _make_ack_message(correlation_id, _amf3_object([
+                    ("error_code",       _amf3_int(0)),
+                    ("server_time",      _amf3_double(now_ms)),
+                    ("dock_steal_count", _amf3_int(0)),
+                ]))
+            role["dock_steal_count"] = dock_steal - 1
             role["copper"] = min(999999999.0, float(role.get("copper", 100000)) + 30000.0)
             _record_daily_action(9)
             _save()
             return _make_ack_message(correlation_id, _amf3_object([
-                ("error_code",    _amf3_int(-1)),
-                ("is_success",    _amf3_bool(True)),
-                ("stolen_copper", _amf3_int(30000)),
-                ("copper",        _amf3_double(float(role["copper"]))),
+                ("error_code",       _amf3_int(-1)),
+                ("server_time",      _amf3_double(now_ms)),
+                ("is_success",       _amf3_bool(True)),
+                ("stolen_copper",    _amf3_int(30000)),
+                ("dock_steal_count", _amf3_int(role["dock_steal_count"])),
+                ("copper",           _amf3_double(float(role["copper"]))),
             ]))
-        if "FETCH" in op_name or "SAIL" in op_name or "START" in op_name or "DISPATCH" in op_name:
-            role["copper"] = min(999999999.0, float(role.get("copper", 100000)) + 50000.0)
-            used = int(role.get("dock_used_count", 0) or 0)
-            if used < 4:
-                role["dock_used_count"] = used + 1
-            _record_daily_action(8)
-            _save()
-        dock_used = min(4, max(0, int(role.get("dock_used_count", 0) or 0)))
+        if "REFRESH" in op_name:
+            if dock_refresh > 0:
+                role["dock_refresh_count"] = dock_refresh - 1
+            elif not _spend_gold(role, 10):
+                dock_err = 0
+            if dock_err == -1:
+                dock_qual = min(5, dock_qual + 1) if dock_qual < 5 else 5
+                role["dock_quality"] = dock_qual
+                role["dock_seed"] = int(role.get("dock_seed", 0) or 0) + 1
+                _save()
+        elif "FETCH" in op_name or "SAIL" in op_name or "START" in op_name or "DISPATCH" in op_name:
+            if dock_left <= 0:
+                dock_err = 0
+            else:
+                role["dock_left_count"] = dock_left - 1
+                role["dock_used_count"] = 4 - role["dock_left_count"]
+                gain_c = 20000 * dock_qual
+                gain_exp = 50 * dock_qual
+                role["copper"] = min(999999999.0, float(role.get("copper", 100000)) + float(gain_c))
+                role["exploit"] = int(role.get("exploit", 1000) or 1000) + gain_exp
+                role["dock_quality"] = random.choice([1, 2, 3])
+                _record_daily_action(8)
+                _save()
+
+        dock_left = max(0, int(role.get("dock_left_count", 4)))
+        dock_steal = max(0, int(role.get("dock_steal_count", 5)))
+        dock_refresh = max(0, int(role.get("dock_refresh_count", 3)))
+        dock_qual = max(1, min(5, int(role.get("dock_quality", 3) or 3)))
+        dseed = int(role.get("dock_seed", 0) or 0)
         ship_list = [
             _amf3_object([
-                ("id",                _amf3_int(100 + i)),
-                ("ship_id",           _amf3_int(100 + i)),
-                ("role_id",           _amf3_int(90010 + i)),
-                ("role_level",        _amf3_int(20 + i * 5)),
-                ("quality",           _amf3_int(5)),
+                ("id",                _amf3_int(100 + dseed * 10 + i)),
+                ("ship_id",           _amf3_int(100 + dseed * 10 + i)),
+                ("role_id",           _amf3_int(90010 + dseed * 10 + i)),
+                ("role_level",        _amf3_int(20 + i * 10)),
+                ("quality",           _amf3_int(min(5, max(1, dock_qual - (i % 2))))),
                 ("status",            _amf3_int(1)),
-                ("base_copper",       _amf3_int(50000)),
-                ("acquire_copper",    _amf3_int(50000)),
-                ("base_exploit",      _amf3_int(100)),
+                ("base_copper",       _amf3_int(20000 * dock_qual)),
+                ("acquire_copper",    _amf3_int(20000 * dock_qual)),
+                ("base_exploit",      _amf3_int(50 * dock_qual)),
                 ("stolen_times",      _amf3_int(0)),
                 ("arrive_time",       _amf3_double(0.0)),
                 ("cfg_item_id",       _amf3_int(0)),
@@ -6012,24 +6764,48 @@ def _handle_manor_request(operation: str, body: Any, correlation_id: str) -> byt
                 ("stealer_name_list", _amf3_array([])),
             ]) for i in range(3)
         ]
+        my_ship = _amf3_object([
+            ("id",          _amf3_int(1000 + dseed)),
+            ("quality",     _amf3_int(dock_qual)),
+            ("status",      _amf3_int(0)),
+            ("arrive_time", _amf3_double(0.0)),
+            ("item_id",     _amf3_int(0)),
+            ("exploit",     _amf3_int(50 * dock_qual)),
+            ("copper",      _amf3_int(20000 * dock_qual)),
+        ])
+        dock_data_obj = _amf3_object([
+            ("server_time",       _amf3_double(now_ms)),
+            ("dock_left_count",   _amf3_int(dock_left)),
+            ("dock_steal_count",  _amf3_int(dock_steal)),
+            ("dock_quality",      _amf3_int(dock_qual)),
+            ("dock_last_steal",   _amf3_double(0.0)),
+            ("copper",            _amf3_double(float(role.get("copper", 100000)))),
+            ("gold",              _amf3_int(int(role.get("gold", 100000)))),
+            ("base_exploit",      _amf3_int(50 * dock_qual)),
+            ("base_copper",       _amf3_int(20000 * dock_qual)),
+            ("acquire_copper",    _amf3_int(20000 * dock_qual)),
+            ("cfg_item_id",       _amf3_int(0)),
+            ("dock_ship",         my_ship),
+            ("stealer_name_list", _amf3_array([])),
+        ])
         fields = [
-            ("error_code",         _amf3_int(-1)),
+            ("error_code",         _amf3_int(dock_err)),
             ("copper",             _amf3_double(float(role.get("copper", 100000)))),
             ("gold",               _amf3_int(int(role.get("gold", 100000)))),
-            ("ship_count",         _amf3_int(3)),
-            ("dock_count",         _amf3_int(3)),
-            ("dock_steal_count",   _amf3_int(5)),
-            ("dock_refresh_count", _amf3_int(3)),
-            ("dock_left_count",    _amf3_int(dock_used)),
-            ("dock_quality",       _amf3_int(5)),
+            ("ship_count",         _amf3_int(len(ship_list))),
+            ("dock_count",         _amf3_int(len(ship_list))),
+            ("dock_steal_count",   _amf3_int(dock_steal)),
+            ("dock_refresh_count", _amf3_int(dock_refresh)),
+            ("dock_left_count",    _amf3_int(dock_left)),
+            ("dock_quality",       _amf3_int(dock_qual)),
             ("dock_last_steal",    _amf3_double(0.0)),
-            ("server_time",        _amf3_double(now_ts)),
+            ("server_time",        _amf3_double(now_ms)),
             ("ship_list",          _amf3_array(ship_list)),
-            ("dock_data",          _amf3_array([])),
-            ("dock_ship",          ship_list[0]),
+            ("dock_data",          dock_data_obj),
+            ("dock_ship",          my_ship),
             ("steal_name",         _amf3_string("")),
             ("steal_id",           _amf3_int(0)),
-            ("exploit",            _amf3_int(int(role.get("prestige", 1000)))),
+            ("exploit",            _amf3_int(int(role.get("exploit", 1000)))),
         ]
         return _make_ack_message(correlation_id, _amf3_object(fields))
 
@@ -6130,6 +6906,9 @@ def _handle_manor_request(operation: str, body: Any, correlation_id: str) -> byt
     fig = role.get("figure", 1008)
     if fig < 1000:
         fig = FIGURE_MAP.get(fig, 1008)
+    _ensure_daily_fresh(role)
+    vip_cfg_m = config_loader.get_vip_cfg(int(role.get("vip_level", 0) or 0))
+    tax_max = max(1, int(vip_cfg_m.get("tax_max", 20) or 20))
     tax_today = int(role.get("tax_count_today", 0))
     fields = [
         ("error_code",      _amf3_int(-1)),
@@ -6146,8 +6925,8 @@ def _handle_manor_request(operation: str, body: Any, correlation_id: str) -> byt
         ("master_name",     _amf3_string("")),
         ("step",            _amf3_int(1)),
         ("farm_mature",     _amf3_bool(True)),
-        ("tax_left_count",  _amf3_int(max(0, 15 - tax_today))),
-        ("tax_max_count",   _amf3_int(15)),
+        ("tax_left_count",  _amf3_int(max(0, tax_max - tax_today))),
+        ("tax_max_count",   _amf3_int(tax_max)),
         ("tax_count_today", _amf3_int(tax_today)),
         ("dock_ships",      _amf3_array([])),
         ("capture_list",    _amf3_array([])),
@@ -6248,33 +7027,43 @@ def _handle_legion_request(operation: str, body: Any, correlation_id: str) -> by
 
 
 def _handle_sea_chest_request(correlation_id: str, body: Any = None) -> bytes:
-    """Handle SCENE.seaChest matching OPDataManager::onSeaChest."""
+    """Handle SCENE.seaChest matching OPDataManager::onSeaChest (0: 珊瑚丛 1x, 1: 沉船 10x, 2: 遗迹 50x)."""
+    import random
     role = _get_role()
     chest_type = 0
-    any_count = 1
+    explicit_count = 0
     if isinstance(body, dict):
         chest_type = int(body.get("3_type", body.get("type", 0)) or 0)
-        any_count = max(1, int(body.get("4_anyCount", body.get("anyCount", body.get("count", 1))) or 1))
+        explicit_count = int(body.get("4_anyCount", body.get("anyCount", body.get("count", 0))) or 0)
     elif isinstance(body, list):
         if len(body) >= 3 and str(body[2]).lstrip("-").isdigit():
             chest_type = int(body[2])
         if len(body) >= 4 and str(body[3]).isdigit():
-            any_count = max(1, int(body[3]))
+            explicit_count = int(body[3])
     chest_type = max(0, min(2, chest_type))
 
+    # Client sends [roleId, '', type, 0] -> draw count is determined by type (1/10/50) unless explicit_count > 1
+    default_draws = {0: 1, 1: 10, 2: 50}
+    any_count = max(default_draws.get(chest_type, 1), explicit_count)
+
     cost_per = 10 if chest_type == 1 else (20 if chest_type == 2 else 0)
-    gold_cost = cost_per * any_count
+    gold_cost = cost_per * (1 if explicit_count == 0 else any_count)
     if gold_cost > 0:
         _spend_gold(role, gold_cost)
-    role["copper"] = min(999999999.0, float(role.get("copper", 100000)) + 10000.0 * any_count)
+    role["copper"] = min(999999999.0, float(role.get("copper", 100000)) + 2000.0 * any_count)
 
-    pool_by_type = {
-        0: [(300053, 2 * any_count), (300051, 1 * any_count)],
-        1: [(300076, 1 * any_count), (300053, 5 * any_count)],
-        2: [(300077, 1 * any_count), (300056, 2 * any_count)],
+    RANDOM_POOLS = {
+        0: [300053, 300054, 300051, 300038, 300039, 300040, 300041, 300048, 500001, 500011, 500021],
+        1: [300054, 300055, 300048, 300049, 300076, 300156, 500002, 500012, 500022, 500032, 300038, 300039],
+        2: [300055, 300056, 300057, 300049, 300076, 300077, 300157, 500003, 500013, 500023, 500033, 300061],
     }
-    chosen = pool_by_type.get(chest_type, [(300053, any_count)])
-    for iid, cnt in chosen:
+    pool = RANDOM_POOLS.get(chest_type, RANDOM_POOLS[0])
+    counts: dict[int, int] = {}
+    for _ in range(any_count):
+        picked = random.choice(pool)
+        counts[picked] = counts.get(picked, 0) + 1
+
+    for iid, cnt in counts.items():
         _add_item_to_bag(iid, cnt)
 
     _record_daily_action(14)
@@ -6283,8 +7072,9 @@ def _handle_sea_chest_request(correlation_id: str, body: Any = None) -> bytes:
         _amf3_object([
             ("cfgItemId",     _amf3_int(iid)),
             ("cfgItem_count", _amf3_int(cnt)),
-        ]) for iid, cnt in chosen
+        ]) for iid, cnt in counts.items()
     ]
+    print(f"  [SEA_CHEST] type={chest_type} draws={any_count} items={len(counts)} types", flush=True)
     return _make_ack_message(correlation_id, _amf3_object([
         ("error",       _amf3_int(-1)),
         ("error_code",  _amf3_int(-1)),
@@ -6298,38 +7088,140 @@ def _handle_sea_chest_request(correlation_id: str, body: Any = None) -> bytes:
     ]))
 
 
+def _eval_trial_condition(role: dict, items: list, cur_db: sqlite3.Cursor, ctype: int, cval: int) -> bool:
+    """Evaluate a single cfg_trail condition against actual player progress."""
+    ctype = int(ctype or 0)
+    cval = int(cval or 0)
+    if ctype == 2:
+        # Clear designated campaign (cfg_camp_id)
+        if cval in (role.get("passed_camps") or []):
+            return True
+        wins = role.get("battle_wins", {})
+        stars = role.get("camp_stars", {})
+        row = cur_db.execute("SELECT MAX(CAST(cfg_army_id AS INT)) FROM cfg_army WHERE cfg_camp_id = ?", (cval,)).fetchone()
+        if row and row[0]:
+            last_aid = str(int(row[0]))
+            if int(wins.get(last_aid, 0) or 0) > 0 or int(stars.get(last_aid, 0) or 0) > 0:
+                return True
+        return False
+    if ctype == 3:
+        # Own equipment meeting (require_level >= (cval//100)*10, quality >= cval%100)
+        req_lvl = (cval // 100) * 10
+        req_qual = cval % 100
+        for it in items:
+            cid = int(it.get("cfg_item_id", 0) or 0)
+            if cid <= 0:
+                continue
+            r = cur_db.execute("SELECT type, quality, require_level FROM cfg_item WHERE cfg_item_id = ?", (cid,)).fetchone()
+            if r and int(r[0] or 0) in (1, 2, 3, 4, 5, 6) and int(r[2] or 0) >= req_lvl and int(r[1] or 0) >= req_qual:
+                return True
+        return False
+    if ctype == 4:
+        # Enhance any equipment to level >= cval
+        return max([int(it.get("level", 1) or 1) for it in items], default=0) >= cval
+    if ctype == 5:
+        # Total talent points >= cval
+        rt_sum = sum(int(v or 0) for v in (role.get("role_talents") or {}).values())
+        at_sum = sum(int(v or 0) for v in (role.get("awakened_talents") or {}).values())
+        return (rt_sum + at_sum) >= cval
+    if ctype == 6:
+        # Recruit >= cval companions
+        return len(role.get("generals") or []) >= cval
+    if ctype == 7:
+        # Companion grow coefficient grade (2=B, 3=A, 4=S, 5=SS)
+        grade_thresh = {2: 2.0, 3: 3.5, 4: 5.5, 5: 8.0}.get(cval, 2.0)
+        for g in role.get("generals") or []:
+            cid = int(g.get("cfg_general_id", 0) or 0)
+            r = cur_db.execute("SELECT str_grow, agi_grow, sta_grow, int_grow FROM cfg_general WHERE cfg_general_id = ?", (cid,)).fetchone()
+            if r:
+                best = max(
+                    float(r[0] or 0) + float(g.get("str_add", 0) or 0),
+                    float(r[1] or 0) + float(g.get("agi_add", 0) or 0),
+                    float(r[2] or 0) + float(g.get("sta_add", 0) or 0),
+                    float(r[3] or 0) + float(g.get("int_add", 0) or 0),
+                )
+                if best >= grade_thresh:
+                    return True
+        return False
+    if ctype == 8:
+        # Defeat trial boss army with 3 stars
+        return int((role.get("camp_stars") or {}).get(str(cval), 0) or 0) >= 3
+    return False
+
+
 def _handle_trail_request(operation: str, body: Any, correlation_id: str) -> bytes:
     """Handle TASK.trail / TASK.trailReward matching OPDataManager::onTrail & onTrailReWard."""
     role = _get_role()
     claimed = role.setdefault("trail_claimed", [])
+    items = _get_player_items()
     op_upper = operation.upper()
 
     if "REWARD" in op_upper:
         tid = 1001
         if isinstance(body, list) and len(body) >= 3 and str(body[2]).isdigit():
             tid = int(body[2])
-        if tid not in claimed:
-            claimed.append(tid)
-        _add_item_to_bag(300056, 1)
-        _add_item_to_bag(300076, 1)
+        ok = False
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            cur = conn.cursor()
+            row = cur.execute(
+                "SELECT cfg_trail_id, require_level, require_id, army_id, "
+                "type1, value1, type2, value2, type3, value3, "
+                "reward_item_1, item_amount_1, reward_item_2, item_amount_2, "
+                "reward_item_3, item_amount_3, reward_item_4, item_amount_4 "
+                "FROM cfg_trail WHERE cfg_trail_id = ?",
+                (tid,),
+            ).fetchone()
+            if row and tid not in claimed:
+                req_lvl, req_id = int(row[1] or 1), int(row[2] or 0)
+                t1 = _eval_trial_condition(role, items, cur, row[4], row[5])
+                t2 = _eval_trial_condition(role, items, cur, row[6], row[7])
+                t3 = _eval_trial_condition(role, items, cur, row[8], row[9])
+                prev_ok = (req_id == 0) or (req_id in claimed)
+                if int(role.get("level", 1) or 1) >= req_lvl and prev_ok and t1 and t2 and t3:
+                    claimed.append(tid)
+                    for idx_r in range(10, 18, 2):
+                        ri = int(row[idx_r] or 0)
+                        ra = int(row[idx_r + 1] or 0)
+                        if ri > 0 and ra > 0:
+                            _add_item_to_bag(ri, ra)
+                    ok = True
+            conn.close()
+        except Exception as e:
+            print(f"  [TRAIL] reward verify error: {e}", flush=True)
+        if not ok:
+            return _make_ack_message(correlation_id, _amf3_object([
+                ("error_code", _amf3_int(0)),
+            ]))
         _record_daily_action(23)
         _save()
         return _make_ack_message(correlation_id, _amf3_object([
             ("error_code", _amf3_int(-1)),
+            ("item_data",  _build_item_data()),
+            ("bag_list",   _build_player_items_amf3()),
         ]))
 
     trail_list = []
+    stars = role.get("camp_stars", {})
     try:
         conn = sqlite3.connect(DB_PATH)
-        for (tid,) in conn.execute("SELECT cfg_trail_id FROM cfg_trail ORDER BY cfg_trail_id").fetchall():
-            tid = int(tid)
+        cur = conn.cursor()
+        for row in cur.execute(
+            "SELECT cfg_trail_id, army_id, type1, value1, type2, value2, type3, value3 FROM cfg_trail ORDER BY cfg_trail_id"
+        ).fetchall():
+            tid = int(row[0])
+            aid = str(int(row[1] or row[7] or 0))
+            t1 = _eval_trial_condition(role, items, cur, row[2], row[3])
+            t2 = _eval_trial_condition(role, items, cur, row[4], row[5])
+            t3 = _eval_trial_condition(role, items, cur, row[6], row[7])
+            score = min(3, int(stars.get(aid, 0) or 0))
             trail_list.append(_amf3_object([
                 ("cfg_trail_id", _amf3_int(tid)),
-                ("trail1",       _amf3_bool(True)),
-                ("trail2",       _amf3_bool(True)),
-                ("trail3",       _amf3_bool(True)),
+                ("trail1",       _amf3_bool(t1)),
+                ("trail2",       _amf3_bool(t2)),
+                ("trail3",       _amf3_bool(t3)),
                 ("get_reward",   _amf3_bool(tid in claimed)),
-                ("army_score",   _amf3_int(3)),
+                ("army_score",   _amf3_int(score)),
             ]))
         conn.close()
     except Exception as e:
@@ -6355,6 +7247,15 @@ def _build_pets_amf3() -> bytes:
         })
     pet_objs = []
     for p in pets:
+        p_skills = []
+        for idx_s, sk in enumerate(p.get("skills", []) or []):
+            if isinstance(sk, dict):
+                p_skills.append(_amf3_object([
+                    ("petId",      _amf3_int(int(p.get("pet_id", 1)))),
+                    ("recordId",   _amf3_int(int(sk.get("recordId", idx_s + 1)))),
+                    ("level",      _amf3_int(int(sk.get("level", 1)))),
+                    ("cfgSkillId", _amf3_int(int(sk.get("cfgSkillId", 0)))),
+                ]))
         pet_objs.append(_amf3_object([
             ("pet_id",           _amf3_int(int(p.get("pet_id", 1)))),
             ("cfg_pet_id",       _amf3_int(int(p.get("cfg_pet_id", 1)))),
@@ -6382,8 +7283,8 @@ def _build_pets_amf3() -> bytes:
             ("sta_grow_ceil",    _amf3_int(int(p.get("sta_grow_ceil", 4000)))),
             ("int_grow_ceil",    _amf3_int(int(p.get("int_grow_ceil", 4000)))),
             ("luc_grow_ceil",    _amf3_int(int(p.get("luc_grow_ceil", 4000)))),
-            ("skill_slot",       _amf3_int(3)),
-            ("skills",           _amf3_array([])),
+            ("skill_slot",       _amf3_int(int(p.get("skill_slot", 3) or 3))),
+            ("skills",           _amf3_array(p_skills)),
         ]))
     return _amf3_array(pet_objs)
 
@@ -6415,9 +7316,39 @@ def _add_pet_from_cfg(cfg_pet_id: int) -> dict:
     return new_pet
 
 
+def _add_pet_exp(target_pet: dict, gain_exp: int) -> None:
+    """Grant pet exp and level up per cfg_pet_level (need_exp) table."""
+    target_pet["exp"] = int(target_pet.get("exp", 0) or 0) + max(0, int(gain_exp))
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        while int(target_pet.get("level", 1)) < 100:
+            cur_lvl = int(target_pet.get("level", 1))
+            row = conn.execute("SELECT need_exp FROM cfg_pet_level WHERE level = ?", (cur_lvl,)).fetchone()
+            need_exp = int(row[0]) if (row and row[0]) else (cur_lvl * 1000)
+            if target_pet["exp"] >= need_exp:
+                target_pet["exp"] -= need_exp
+                target_pet["level"] = cur_lvl + 1
+                target_pet["health_point"] = int(target_pet.get("health_point", 2000)) + 150
+                target_pet["physical_attack"] = int(target_pet.get("physical_attack", 300)) + 30
+                target_pet["spell_attack"] = int(target_pet.get("spell_attack", 300)) + 30
+            else:
+                break
+        conn.close()
+    except Exception:
+        while int(target_pet.get("level", 1)) < 100:
+            cur_lvl = int(target_pet.get("level", 1))
+            need_exp = cur_lvl * 1000
+            if target_pet["exp"] >= need_exp:
+                target_pet["exp"] -= need_exp
+                target_pet["level"] = cur_lvl + 1
+            else:
+                break
+
+
 def _handle_pet_request(operation: str, body: Any, correlation_id: str) -> bytes:
-    """Handle GENERAL.pet / PET.* matching OPDataManager::onPetData & onPets."""
+    """Handle GENERAL.pet / PET.* matching OPDataManager & Wiki Guardian Beast mechanics."""
     role = _get_role()
+    _ensure_daily_fresh(role)
     pets = role.setdefault("pets", [])
     if not pets:
         _add_pet_from_cfg(1)
@@ -6426,76 +7357,285 @@ def _handle_pet_request(operation: str, body: Any, correlation_id: str) -> bytes
         _save()
 
     op_upper = operation.upper()
+    import random
+    polish_adds = {"str": 0, "sta": 0, "luc": 0, "int": 0, "agi": 0}
+    pet_err = -1
+    results = role.setdefault("pet_adventure_islands", [1, 2, 3])
+    if not isinstance(results, list) or len(results) < 3:
+        results = [1, 2, 3]
+        role["pet_adventure_islands"] = results
+
+    def _find_pet(pid_val: int) -> dict:
+        return next((p for p in pets if int(p.get("pet_id", 0)) == pid_val or int(p.get("cfg_pet_id", 0)) == pid_val), pets[0])
+
     if "BIRTH" in op_upper and "REBIRTH" not in op_upper:
-        pet_id = 1
-        if isinstance(body, list) and len(body) > 2 and str(body[2]).isdigit():
-            pet_id = int(body[2])
-        target_pet = next((p for p in pets if int(p.get("pet_id", 1)) == pet_id), pets[0])
-        target_pet["is_birth"] = 1
-        target_pet["rebirth"] = int(target_pet.get("rebirth", 0)) + 1
-        target_pet["level"] = 1
-        target_pet["quality"] = min(5, int(target_pet.get("quality", 4)) + 1)
-        target_pet["health_point"] = int(target_pet.get("health_point", 2000)) + 500
-        target_pet["physical_attack"] = int(target_pet.get("physical_attack", 300)) + 100
-        target_pet["spell_attack"] = int(target_pet.get("spell_attack", 300)) + 100
-        for gk in ("str_grow", "agi_grow", "sta_grow", "int_grow", "luc_grow"):
-            target_pet[gk] = min(4000, int(target_pet.get(gk, 500)) + 100)
-        _record_daily_action(22)
-        _save()
-        print(f"  [PET.birth] Hatched/Rebirthed pet {pet_id}: rebirth={target_pet['rebirth']} quality={target_pet['quality']}", flush=True)
+        pet_id = int(body[2]) if isinstance(body, list) and len(body) > 2 and str(body[2]).isdigit() else 1
+        target_pet = _find_pet(pet_id)
+        if int(target_pet.get("is_birth", 1) or 0) == 1:
+            pet_err = 0
+        else:
+            target_pet["is_birth"] = 1
+            _save()
+            print(f"  [PET.birth] Hatched egg pet={pet_id} at lvl={target_pet.get('level', 1)}", flush=True)
     elif "PREPARE" in op_upper:
         pet_id = int(body[2]) if isinstance(body, list) and len(body) > 2 and str(body[2]).isdigit() else 1
         for p in pets:
             p["prepared"] = 1 if int(p.get("pet_id", 1)) == pet_id else 0
         _save()
-    elif any(k in op_upper for k in ["TRAIN", "INTERACT", "FEED", "PLAY"]):
-        # petFeed sends [role_id, code, feed_type, pet_id]; petTrain sends [role_id, code, pet_id, ...]
-        if "FEED" in op_upper and isinstance(body, list) and len(body) > 3 and str(body[3]).isdigit():
-            pet_id = int(body[3])
-        elif isinstance(body, list) and len(body) > 2 and str(body[2]).isdigit():
-            pet_id = int(body[2])
-        else:
-            pet_id = 1
-        target_pet = next((p for p in pets if int(p.get("pet_id", 1)) == pet_id), pets[0])
-        target_pet["exp"] = int(target_pet.get("exp", 0)) + 1000
-        cur_lvl = int(target_pet.get("level", 1))
-        need_exp = cur_lvl * 1000
-        if target_pet["exp"] >= need_exp and cur_lvl < 100:
-            target_pet["exp"] -= need_exp
-            target_pet["level"] = cur_lvl + 1
-        _record_daily_action(22)
-        _save()
-        print(f"  [PET.feed/train] pet_id={pet_id} level={target_pet['level']} exp={target_pet['exp']}", flush=True)
-    elif "REBIRTH" in op_upper or "SKILLSLOT" in op_upper or "POLISH" in op_upper or "CULTIVATE" in op_upper:
+    elif "PETUSE" in op_upper or op_upper.endswith(".USE"):
+        # [roleId, code, petId, userItemId] -> exp card or cfgSkillId from cfg_item.effect_value
         pet_id = int(body[2]) if isinstance(body, list) and len(body) > 2 and str(body[2]).isdigit() else 1
-        target_pet = next((p for p in pets if int(p.get("pet_id", 1)) == pet_id), pets[0])
-        if "REBIRTH" in op_upper:
-            target_pet["rebirth"] = int(target_pet.get("rebirth", 0) or 0) + 1
-            for gk in ("str_grow", "agi_grow", "sta_grow", "int_grow", "luc_grow"):
-                target_pet[gk] = min(4000, int(target_pet.get(gk, 500) or 500) + 50)
-        elif "SKILLSLOT" in op_upper:
-            target_pet["skill_slot"] = min(6, int(target_pet.get("skill_slot", 1) or 1) + 1)
-            _spend_gold(role, 20)
+        item_uid = int(body[3]) if isinstance(body, list) and len(body) > 3 and str(body[3]).isdigit() else 0
+        target_pet = _find_pet(pet_id)
+        items = _get_player_items()
+        bag_it = next((it for it in items if int(it.get("item_id", 0)) == item_uid or int(it.get("cfg_item_id", 0)) == item_uid), None)
+        if not bag_it:
+            pet_err = 0
+        else:
+            cid = int(bag_it.get("cfg_item_id", 0) or 0)
+            eff_type, eff_val = 0, 0
+            try:
+                conn_pi = sqlite3.connect(DB_PATH)
+                pi_row = conn_pi.execute("SELECT effect_type, effect_value FROM cfg_item WHERE cfg_item_id = ?", (cid,)).fetchone()
+                conn_pi.close()
+                if pi_row:
+                    eff_type, eff_val = int(pi_row[0] or 0), int(pi_row[1] or 0)
+            except Exception:
+                pass
+            consumed = False
+            EXP_CARDS = {300156: 2000, 300157: 10000, 300158: 3000, 300159: 10000, 300160: 50000, 300161: 100000}
+            if eff_type == 30 or 60001 <= eff_val <= 60999 or (300148 <= cid <= 300155) or (300168 <= cid <= 300175):
+                real_sid = eff_val if eff_val >= 60001 else (60001 + max(0, cid - 300148))
+                sks = target_pet.setdefault("skills", [])
+                max_slots = max(1, int(target_pet.get("skill_slot", 3) or 3))
+                existing_sk = next((s for s in sks if int(s.get("cfgSkillId", 0)) == real_sid), None)
+                if existing_sk:
+                    if int(existing_sk.get("level", 1)) < 10:
+                        existing_sk["level"] = int(existing_sk.get("level", 1)) + 1
+                        consumed = True
+                    else:
+                        pet_err = 0
+                elif len(sks) < max_slots:
+                    sks.append({"recordId": len(sks) + 1, "level": 1, "cfgSkillId": real_sid})
+                    consumed = True
+                else:
+                    pet_err = 0
+            elif cid in EXP_CARDS or eff_val > 0:
+                _add_pet_exp(target_pet, eff_val if eff_val > 0 else EXP_CARDS.get(cid, 3000))
+                consumed = True
+            if consumed:
+                bag_it["amount"] = int(bag_it.get("amount", 1) or 1) - 1
+                if bag_it["amount"] <= 0 and bag_it in items:
+                    items.remove(bag_it)
+                _record_daily_action(26)
+                _save()
+                print(f"  [PET.use] pet={pet_id} item={cid} eff=({eff_type},{eff_val}) lvl={target_pet['level']}", flush=True)
+    elif "PETTRAIN" in op_upper:
+        # 守护兽互动 (CDlgMyPetRight slot machine roll -> Daily Action #22)
+        pick_idx = 1
+        pet_id = int(pets[0].get("pet_id", 1))
+        if isinstance(body, list):
+            if len(body) >= 4 and str(body[3]).isdigit():
+                pick_idx = max(1, min(3, int(body[2] or 1)))
+                pet_id = int(body[3] or pet_id)
+            elif len(body) >= 3 and str(body[2]).isdigit():
+                pick_idx = max(1, min(3, int(body[2] or 1)))
+        elif isinstance(body, dict):
+            pick_idx = max(1, min(3, int(body.get("3_idx", body.get("idx", 1)) or 1)))
+            pet_id = int(body.get("4_petId", body.get("petId", pet_id)) or pet_id)
+        target_pet = _find_pet(pet_id)
+        used = int(role.get("pet_train_count", 0) or 0)
+        free_max = 5
+        extra_cost = (used - free_max + 1) * 10 if used >= free_max else 0
+        if extra_cost > 0 and not _spend_gold(role, extra_cost):
+            pet_err = 0
+        else:
+            role["pet_train_count"] = used + 1
+            results[:] = [random.randint(1, 3), random.randint(1, 3), random.randint(1, 3)]
+            matches = sum(1 for r in results if r == pick_idx)
+            card_cnt = {0: 0, 1: 1, 2: 2, 3: 5}.get(matches, 1)
+            if card_cnt > 0:
+                _add_item_to_bag(300158, card_cnt)
+            _add_pet_exp(target_pet, (matches + 1) * 500)
+            _record_daily_action(22)
+            _save()
+            print(f"  [PET.train/interact] pet={pet_id} pick={pick_idx} roll={results} matches={matches}", flush=True)
+    elif "POLISH" in op_upper or "CULTIVATE" in op_upper:
+        # 守护兽成长培养/洗髓 (Daily Action #26)
+        p_type = 1
+        pet_id = int(pets[0].get("pet_id", 1))
+        if isinstance(body, list):
+            if len(body) >= 4 and str(body[3]).isdigit():
+                p_type = int(body[2] or 1)
+                pet_id = int(body[3] or 1)
+            elif len(body) >= 3 and str(body[2]).isdigit():
+                v = int(body[2] or 1)
+                if any(int(p.get("pet_id", 0)) == v for p in pets) and "POLISH" in op_upper:
+                    pet_id = v
+                else:
+                    p_type = v
+        elif isinstance(body, dict):
+            pet_id = int(body.get("4_petId", body.get("3_petId", pet_id)) or pet_id)
+            p_type = int(body.get("3_type", body.get("type", 1)) or 1)
+        target_pet = _find_pet(pet_id)
+        is_confirm = "CONFIRM" in op_upper
+        if is_confirm:
+            pending = target_pet.pop("temp_polish", {})
+            if pending:
+                for gk, delta in pending.items():
+                    ceil_v = int(target_pet.get(f"{gk}_grow_ceil", 4000) or 4000)
+                    target_pet[f"{gk}_grow"] = max(100, min(ceil_v, int(target_pet.get(f"{gk}_grow", 500)) + int(delta)))
+        else:
+            lo, hi = (1, 15) if p_type >= 2 else (-3, 12)
+            for gk in ("str", "sta", "luc", "int", "agi"):
+                delta = random.randint(lo, hi)
+                polish_adds[gk] = delta
+                ceil_v = int(target_pet.get(f"{gk}_grow_ceil", 4000) or 4000)
+                target_pet[f"{gk}_grow"] = max(100, min(ceil_v, int(target_pet.get(f"{gk}_grow", 500)) + delta))
+            target_pet["temp_polish"] = polish_adds
         _record_daily_action(26)
         _save()
+        print(f"  [PET.polish] pet_id={pet_id} type={p_type} deltas={polish_adds}", flush=True)
+    elif any(k in op_upper for k in ["FEED", "INTERACT", "PLAY"]):
+        # CDlgPetTrain feed: [roleId, code, type (0=300156, 1=300157), petId] -> +exp & +grow (Daily Action #26)
+        feed_type = 0
+        pet_id = int(pets[0].get("pet_id", 1))
+        if isinstance(body, list) and len(body) > 3 and str(body[3]).isdigit():
+            feed_type = int(body[2] or 0)
+            pet_id = int(body[3] or pet_id)
+        elif isinstance(body, list) and len(body) > 2 and str(body[2]).isdigit():
+            pet_id = int(body[2] or pet_id)
+        elif isinstance(body, dict):
+            feed_type = int(body.get("3_type", body.get("type", 0)) or 0)
+            pet_id = int(body.get("4_petId", body.get("3_petId", pet_id)) or pet_id)
+        target_pet = _find_pet(pet_id)
+        req_cid = 300157 if feed_type >= 1 else 300156
+        items = _get_player_items()
+        ball = next((it for it in items if int(it.get("cfg_item_id", 0)) == req_cid and int(it.get("amount", 0)) > 0), None)
+        if ball:
+            ball["amount"] = int(ball["amount"]) - 1
+            if ball["amount"] <= 0 and ball in items:
+                items.remove(ball)
+            _add_pet_exp(target_pet, 10000 if feed_type >= 1 else 2000)
+            grow_gain = 10 if feed_type >= 1 else 5
+            for gk in ("str", "sta", "luc", "int", "agi"):
+                ceil_v = int(target_pet.get(f"{gk}_grow_ceil", 4000) or 4000)
+                target_pet[f"{gk}_grow"] = min(ceil_v, int(target_pet.get(f"{gk}_grow", 500)) + grow_gain)
+                polish_adds[gk] = grow_gain
+        elif _spend_gold(role, 20 if feed_type >= 1 else 5):
+            _add_pet_exp(target_pet, 10000 if feed_type >= 1 else 2000)
+            grow_gain = 10 if feed_type >= 1 else 5
+            for gk in ("str", "sta", "luc", "int", "agi"):
+                ceil_v = int(target_pet.get(f"{gk}_grow_ceil", 4000) or 4000)
+                target_pet[f"{gk}_grow"] = min(ceil_v, int(target_pet.get(f"{gk}_grow", 500)) + grow_gain)
+                polish_adds[gk] = grow_gain
+        else:
+            pet_err = 0
+        if pet_err == -1:
+            _record_daily_action(26)
+            _save()
+        print(f"  [PET.feed] pet_id={pet_id} type={feed_type} level={target_pet['level']} exp={target_pet['exp']}", flush=True)
+    elif "REBIRTH" in op_upper or "SKILLSLOT" in op_upper:
+        pet_id = int(body[2]) if isinstance(body, list) and len(body) > 2 and str(body[2]).isdigit() else 1
+        target_pet = _find_pet(pet_id)
+        if "REBIRTH" in op_upper:
+            cur_rb = int(target_pet.get("rebirth", 0) or 0)
+            cur_lvl = int(target_pet.get("level", 1) or 1)
+            req_lvl = 60 if cur_rb == 0 else (80 if cur_rb == 1 else 999)
+            if int(target_pet.get("is_birth", 1) or 0) != 1 or cur_lvl < req_lvl or cur_rb >= 2:
+                pet_err = 0
+            else:
+                new_rb = cur_rb + 1
+                target_pet["rebirth"] = new_rb
+                target_pet["level"] = 1
+                target_pet["exp"] = 0
+                target_pet["quality"] = min(6, int(target_pet.get("quality", 4) or 4) + 1)
+                new_ceil = 30000 if new_rb == 1 else 40000
+                for gk in ("str", "agi", "sta", "int", "luc"):
+                    target_pet[f"{gk}_grow_ceil"] = max(new_ceil, int(target_pet.get(f"{gk}_grow_ceil", 4000) or 4000))
+                _record_daily_action(26)
+                _save()
+                print(f"  [PET.rebirth] pet={pet_id} -> rebirth={new_rb} ceil={new_ceil}", flush=True)
+        elif "SKILLSLOT" in op_upper:
+            cur_slots = int(target_pet.get("skill_slot", 3) or 3)
+            if cur_slots >= 5:
+                pet_err = 0
+            else:
+                slot_cost = max(250, (cur_slots) * 250)
+                if not _spend_gold(role, slot_cost):
+                    pet_err = 0
+                else:
+                    target_pet["skill_slot"] = cur_slots + 1
+                    _record_daily_action(26)
+                    _save()
     elif "ADVENTURE" in op_upper:
-        _record_daily_action(27)
-        _save()
+        # CDlgAdventureParkItem: refresh vs go adventure (cfg_adventure_combine.combine + #27)
+        if "REFRESH" in op_upper:
+            used_r = int(role.get("pet_adv_refresh_cnt", 0) or 0)
+            cost_g = min(50, (used_r + 1) * 5)
+            if _spend_gold(role, cost_g):
+                role["pet_adv_refresh_cnt"] = used_r + 1
+                results[:] = random.sample(range(1, 17), 3)
+                _save()
+            else:
+                pet_err = 0
+        else:
+            island_id = int(body[2]) if isinstance(body, list) and len(body) > 2 and str(body[2]).isdigit() else results[0]
+            pet_id = int(body[3]) if isinstance(body, list) and len(body) > 3 and str(body[3]).isdigit() else int(pets[0].get("pet_id", 1))
+            if isinstance(body, dict):
+                island_id = int(body.get("3_islandId", island_id) or island_id)
+                pet_id = int(body.get("4_petId", pet_id) or pet_id)
+            target_pet = _find_pet(pet_id)
+            silver_fee = (int(role.get("level", 1) or 1) // 10 + 1) * 2000
+            if float(role.get("copper", 0) or 0) >= float(silver_fee):
+                role["copper"] = float(role.get("copper", 0)) - float(silver_fee)
+            _add_pet_exp(target_pet, 5000)
+            hist = target_pet.setdefault("adv_history", [])
+            hist.append(int(island_id))
+            if len(hist) > 6:
+                del hist[:-6]
+            # Check cfg_adventure_combine matches (column: combine)
+            try:
+                conn = sqlite3.connect(DB_PATH)
+                for crow in conn.execute("SELECT combine, reward_type, reward_value FROM cfg_adventure_combine"):
+                    seq = [int(x) for x in str(crow[0]).split("+") if x.isdigit()]
+                    if seq and len(hist) >= len(seq) and hist[-len(seq):] == seq:
+                        rw_type, rw_val = int(crow[1] or 1), int(crow[2] or 10000)
+                        if rw_type == 1:
+                            _add_pet_exp(target_pet, rw_val)
+                        elif rw_type > 1000:
+                            _add_item_to_bag(rw_type, max(1, rw_val))
+                        break
+                conn.close()
+            except Exception:
+                pass
+            gk = random.choice(["str", "sta", "luc", "int", "agi"])
+            delta = random.randint(2, 12)
+            polish_adds[gk] = delta
+            ceil_v = int(target_pet.get(f"{gk}_grow_ceil", 4000) or 4000)
+            target_pet[f"{gk}_grow"] = max(100, min(ceil_v, int(target_pet.get(f"{gk}_grow", 500)) + delta))
+            results[:] = random.sample(range(1, 17), 3)
+            _record_daily_action(27)
+            _save()
+            print(f"  [PET.adventure] island={island_id} pet={pet_id} next={results}", flush=True)
 
+    used_train = int(role.get("pet_train_count", 0) or 0)
+    rem_train_cnt = max(0, 5 - used_train)
+    energy_cnt = sum(int(it.get("amount", 0) or 0) for it in _get_player_items() if int(it.get("cfg_item_id", 0)) in (300156, 300157))
     return _make_ack_message(correlation_id, _amf3_object([
-        ("error_code",          _amf3_int(-1)),
+        ("error_code",          _amf3_int(pet_err)),
         ("pets",                _build_pets_amf3()),
         ("gold",                _amf3_int(int(role.get("gold", 100000)))),
-        ("train_pet_count",     _amf3_int(5)),
-        ("item_amount",         _amf3_int(10)),
-        ("polish_str_grow_add", _amf3_int(10)),
-        ("polish_sta_grow_add", _amf3_int(10)),
-        ("polish_luc_grow_add", _amf3_int(10)),
-        ("polish_int_grow_add", _amf3_int(10)),
-        ("polish_agi_grow_add", _amf3_int(10)),
-        ("result_1",            _amf3_int(1)),
-        ("result_2",            _amf3_int(1)),
-        ("result_3",            _amf3_int(1)),
+        ("train_pet_count",     _amf3_int(rem_train_cnt)),
+        ("item_amount",         _amf3_int(energy_cnt)),
+        ("polish_str_grow_add", _amf3_int(polish_adds["str"])),
+        ("polish_sta_grow_add", _amf3_int(polish_adds["sta"])),
+        ("polish_luc_grow_add", _amf3_int(polish_adds["luc"])),
+        ("polish_int_grow_add", _amf3_int(polish_adds["int"])),
+        ("polish_agi_grow_add", _amf3_int(polish_adds["agi"])),
+        ("result_1",            _amf3_int(int(results[0]))),
+        ("result_2",            _amf3_int(int(results[1]))),
+        ("result_3",            _amf3_int(int(results[2]))),
     ]))
 
 
@@ -6539,6 +7679,10 @@ def _handle_mausoleum_request(operation: str, correlation_id: str) -> bytes:
             role["mausoleum_hp"] = 1000000
             role["mausoleum_damage"] = 0
         role.setdefault("mausoleum_weak_ts", 0.0)
+        unlocked = role.setdefault("unlocked_scenes", [2001, 2002, 2003, 2004])
+        if 4001 not in unlocked:
+            unlocked.append(4001)
+        _save()
         return _build_scene_change_response(correlation_id, 4001, 800, 121)
 
     if "LEAVE" in op_upper:
@@ -6546,7 +7690,8 @@ def _handle_mausoleum_request(operation: str, correlation_id: str) -> bytes:
         prev_sid = int(prev[0]) if int(prev[0]) != 4001 else 2001
         return _build_scene_change_response(correlation_id, prev_sid, int(prev[1]), int(prev[2]))
 
-    now_ts = float(int(time.time()))
+    now_s = float(int(time.time()))
+    now_ts = now_s * 1000.0
     if "REVIVE" in op_upper:
         _spend_gold(role, 2)
         role["mausoleum_weak_ts"] = 0.0
@@ -6566,6 +7711,8 @@ def _handle_mausoleum_request(operation: str, correlation_id: str) -> bytes:
         role["mausoleum_hp"] = cur_hp
     cur_dmg = int(role.get("mausoleum_damage", 0) or 0)
     weak_ts = float(role.get("mausoleum_weak_ts", 0.0) or 0.0)
+    if 0 < weak_ts < 1e12:
+        weak_ts *= 1000.0
     dmg_list = []
     if cur_dmg > 0:
         dmg_list.append(_amf3_object([
@@ -7206,7 +8353,7 @@ def _handle_item_request(operation: str, body: list, correlation_id: str) -> byt
                 SILVER_CARDS = {300053: 5000, 300054: 10000, 300055: 20000, 300056: 50000, 300057: 100000}
                 PACK_CONTENTS = {
                     300063: (20, [(300053, 10), (300064, 1), (200002, 1)]),
-                    300064: (30, [(300065, 1), (200048, 1)]),
+                    300064: (30, [(300065, 1), (200532, 1), (200533, 1), (200534, 1), (200535, 1), (200536, 1), (200537, 1)]),
                     300065: (40, [(300066, 1), (300053, 50), (300061, 3)]),
                     300066: (40, [(300067, 1), (300053, 50), (300061, 5), (300033, 2)]),
                     300067: (50, [(300068, 1), (300053, 50), (300061, 5)]),
@@ -7216,8 +8363,18 @@ def _handle_item_request(operation: str, body: list, correlation_id: str) -> byt
                     300071: (100, [(300072, 1), (300054, 50), (300061, 10)]),
                     300072: (100, [(300073, 1), (300054, 100), (300061, 10)]),
                     300073: (100, [(300054, 100), (300061, 10)]),
-                    300074: (0, [(300002, 1), (300057, 2), (300049, 1), (300084, 1)]),
-                    300084: (0, [(200039, 1)]),
+                    300074: (0, [(300002, 1), (300057, 2), (300049, 1), (300084, 1), (300085, 1), (300086, 1), (300087, 1), (300088, 1), (300089, 1)]),
+                    300075: (0, [(300054, 5), (300048, 2), (500001, 2), (500051, 2)]),
+                    300084: (0, [(200496, 1)]),
+                    300085: (0, [(200497, 1)]),
+                    300086: (0, [(200498, 1)]),
+                    300087: (0, [(200499, 1)]),
+                    300088: (0, [(200500, 1)]),
+                    300089: (0, [(200501, 1)]),
+                    600056: (20, [(300055, 2), (500002, 1), (300048, 1)]),
+                    600057: (20, [(300055, 2), (500052, 1), (300048, 1)]),
+                    600058: (50, [(300056, 2), (500003, 1), (300049, 1)]),
+                    600059: (20, [(300055, 2), (500062, 1), (300048, 1)]),
                     300097: (0, [(300057, 1), (300081, 1)]),
                     300133: (0, [(300033, 2), (300038, 2), (300041, 3)]),
                     300134: (0, [(300034, 2), (300038, 4), (300041, 5)]),
@@ -7337,6 +8494,62 @@ def _handle_item_request(operation: str, body: list, correlation_id: str) -> byt
                     print(f"  [ITEM.using] Consumed {consumed}x item {item_id} (cfg {cfg_id}, eff={eff_type})", flush=True)
         return _build_item_response(correlation_id, error_code=item_err_code, rewards=rewards)
 
+    elif "buy" in op_lower:
+        # NPC 商店购买装备/道具: [role_id, code, cfg_npc_id, cfg_item_id, amount]
+        npc_id = 0
+        cfg_item_id = 0
+        buy_amt = 1
+        if isinstance(body, list):
+            if len(body) >= 5:
+                npc_id = int(body[2] or 0)
+                cfg_item_id = int(body[3] or 0)
+                buy_amt = max(1, int(body[4] or 1))
+            elif len(body) >= 4:
+                npc_id = int(body[2] or 0)
+                cfg_item_id = int(body[3] or 0)
+        elif isinstance(body, dict):
+            npc_id = int(body.get("3_cfgNpcId", body.get("cfgNpcId", 0)) or 0)
+            cfg_item_id = int(body.get("4_cfgItemId", body.get("cfgItemId", 0)) or 0)
+            buy_amt = max(1, int(body.get("5_amount", body.get("amount", 1)) or 1))
+
+        buy_err = -1
+        unit_price = 1000
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            srow = None
+            if npc_id > 0:
+                srow = conn.execute(
+                    "SELECT price FROM cfg_sell WHERE cfg_item_id = ? AND cfg_npc_id = ?",
+                    (cfg_item_id, npc_id),
+                ).fetchone()
+            if not srow:
+                srow = conn.execute(
+                    "SELECT price FROM cfg_sell WHERE cfg_item_id = ? LIMIT 1",
+                    (cfg_item_id,),
+                ).fetchone()
+            if srow and srow[0] is not None:
+                unit_price = int(srow[0])
+            else:
+                icfg = config_loader.get_item(cfg_item_id)
+                if icfg:
+                    unit_price = int(icfg.get("buy_price") or (int(icfg.get("sell_price") or 500) * 2))
+            conn.close()
+        except Exception as e:
+            print(f"  [ITEM.buy] price lookup err: {e}", flush=True)
+
+        total_cost = unit_price * buy_amt
+        cur_copper = float(role.get("copper", 0) or 0)
+        if cfg_item_id <= 0:
+            buy_err = 268
+        elif cur_copper < total_cost:
+            buy_err = 2
+        else:
+            role["copper"] = max(0.0, cur_copper - float(total_cost))
+            _add_item_to_bag(cfg_item_id, buy_amt)
+            _save()
+            print(f"  [ITEM.buy] npc={npc_id} bought {buy_amt}x cfg_item_id={cfg_item_id} for {total_cost} copper", flush=True)
+        return _build_item_response(correlation_id, error_code=buy_err)
+
     elif "sell" in op_lower:
         # 物品出售逻辑 (body: [role_id, code, item_id])
         item_id = None
@@ -7395,7 +8608,31 @@ def _handle_item_request(operation: str, body: list, correlation_id: str) -> byt
         print(f"  [ITEM.upgrade] Crafted cfg_item_id={target_cfg_id} consuming item_id={mat_item_id}", flush=True)
         return _build_item_response(correlation_id, error_code=-1, rewards=[{"type": 2, "value": target_cfg_id}])
 
-    elif any(k in op_lower for k in ["upgrade", "rise", "forge"]):
+    elif "rise" in op_lower:
+        # 装备升星 / 套装星级提升 -> USER_ITEM.rise (+0x14)
+        target_iid = None
+        if isinstance(body, list) and len(body) >= 3 and str(body[2]).isdigit():
+            target_iid = int(body[2])
+        elif isinstance(body, dict):
+            target_iid = int(body.get("3_itemId") or body.get("item_id") or body.get("itemId") or 0) or None
+        target_item = next((it for it in items if target_iid and int(it.get("item_id", 0)) == target_iid), None)
+        if target_item:
+            cur_rise = int(target_item.get("rise", 0) or 0)
+            new_rise = min(10, cur_rise + 1)
+            target_item["rise"] = new_rise
+            _save()
+            print(f"  [ITEM.rise] Item {target_iid} rise star {cur_rise} -> {new_rise}", flush=True)
+        return _make_ack_message(correlation_id, _amf3_object([
+            ("error_code",   _amf3_int(-1)),
+            ("rise_success", _amf3_bool(True)),
+            ("items",        _build_player_items_amf3()),
+            ("item_data",    _build_item_data()),
+            ("generals",     _build_generals_list()),
+            ("copper",       _amf3_double(float(role.get("copper", 100000)))),
+            ("gold",         _amf3_int(int(role.get("gold", 5000)))),
+        ]))
+
+    elif any(k in op_lower for k in ["upgrade", "forge"]):
         return _handle_forge_request(body, correlation_id)
 
     elif "unequip" in op_lower:
@@ -7449,24 +8686,199 @@ def _handle_item_request(operation: str, body: list, correlation_id: str) -> byt
             item_id = int(body[2])
         elif isinstance(body, list) and len(body) >= 1 and str(body[-1]).isdigit():
             item_id = int(body[-1])
+        elif isinstance(body, dict):
+            item_id = int(body.get("3_itemId") or body.get("item_id") or body.get("itemId") or 0) or None
         target_item = None
         for it in items:
             if item_id is not None and int(it.get("item_id", 0)) == item_id:
                 target_item = it
                 break
         if target_item:
+            cfg_id_melt = int(target_item.get("cfg_item_id", 0) or 0)
+            cfg_info = config_loader.get_item(cfg_id_melt) or {}
+            qual = int(cfg_info.get("quality", 1) or 1)
+            rise_val = int(target_item.get("rise", 0) or 0)
+            lvl_val = int(target_item.get("level", 1) or 1)
+            high_tier = (rise_val >= 11) or (lvl_val >= 50)
+
             if target_item.get("equiped"):
                 part = _get_item_part(target_item)
                 if part in SLOT_NAME_MAP and equipments.get(SLOT_NAME_MAP[part]) == target_item.get("item_id"):
                     equipments[SLOT_NAME_MAP[part]] = 0
             items.remove(target_item)
-            _add_item_to_bag(300056, 2)
-            role["copper"] = min(999999999.0, float(role.get("copper", 100000)) + 5000.0)
-            rewards.append({"type": 0, "value": 5000})
+
+            # 按客户端 CDlgPEquipeMelt::init (0x591994) 还原对应星石掉落:
+            # 300092 绿星石, 300093 蓝星石, 300094 紫星石, 300095 红星石
+            stone_grants: list[tuple[int, int]] = []
+            if qual >= 6:
+                stone_grants = [(300095, 30 if high_tier else 10), (300094, 60 if high_tier else 20)]
+            elif qual == 5:
+                stone_grants = [(300094, 15 if high_tier else 5), (300093, 30 if high_tier else 10)]
+            elif qual == 4:
+                stone_grants = [(300093, 4 if high_tier else 2), (300092, 8 if high_tier else 4)]
+            elif qual == 3:
+                stone_grants = [(300092, 4 if high_tier else 2)]
+            else:
+                stone_grants = [(300092, 1)]
+
+            for scfg, sqty in stone_grants:
+                _add_item_to_bag(scfg, sqty)
+                rewards.append({"type": scfg, "value": sqty})
+            copper_refund = 5000 + max(0, qual - 2) * 2500
+            role["copper"] = min(999999999.0, float(role.get("copper", 100000)) + float(copper_refund))
+            rewards.append({"type": 0, "value": copper_refund})
             _record_daily_action(28)
             _save()
-            print(f"  [ITEM.melt] Melted item {item_id} -> +2 cfg_300056 & +5000 copper", flush=True)
+            print(f"  [ITEM.melt] Melted item {item_id} (cfg={cfg_id_melt}, q={qual}) -> stones={stone_grants}, copper=+{copper_refund}", flush=True)
         return _build_item_response(correlation_id, error_code=-1, rewards=rewards)
+
+    if "gemcompose" in op_lower and "all" not in op_lower:
+        # 贝壳合成 (Wiki: 2合1 -> cfg_item.gem_compose_id): [role_id, code, cfg_item_id, amount]
+        gem_cid = 0
+        req_amt = 1
+        if isinstance(body, list):
+            gem_cid = int(body[2] or 0) if len(body) > 2 and str(body[2]).isdigit() else 0
+            req_amt = max(1, int(body[3] or 1)) if len(body) > 3 and str(body[3]).isdigit() else 1
+        elif isinstance(body, dict):
+            gem_cid = int(body.get("3_cfgItemId", body.get("cfgItemId", 0)) or 0)
+            req_amt = max(1, int(body.get("4_amount", body.get("amount", 1)) or 1))
+        next_cid = 0
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            row = conn.execute("SELECT gem_compose_id FROM cfg_item WHERE cfg_item_id = ?", (gem_cid,)).fetchone()
+            conn.close()
+            if row and row[0]:
+                next_cid = int(row[0])
+        except Exception:
+            next_cid = (gem_cid + 1) if (500000 <= gem_cid <= 500200 and (gem_cid % 10 != 0)) else 0
+        need_qty = 2 * req_amt
+        total_have = sum(int(it.get("amount", 0) or 0) for it in items if int(it.get("cfg_item_id", 0)) == gem_cid)
+        comp_res = False
+        if total_have >= need_qty and next_cid > 0:
+            rem = need_qty
+            for it in list(items):
+                if int(it.get("cfg_item_id", 0)) == gem_cid and rem > 0:
+                    cur_amt = int(it.get("amount", 0) or 0)
+                    if cur_amt <= rem:
+                        rem -= cur_amt
+                        items.remove(it)
+                    else:
+                        it["amount"] = cur_amt - rem
+                        rem = 0
+            _add_item_to_bag(next_cid, req_amt)
+            comp_res = True
+            _record_daily_action(28)
+            _save()
+            print(f"  [GEM.compose] {need_qty}x {gem_cid} -> {req_amt}x {next_cid}", flush=True)
+        return _make_ack_message(correlation_id, _amf3_object([
+            ("error_code",     _amf3_int(-1 if comp_res else 0)),
+            ("compose_result", _amf3_bool(comp_res)),
+            ("copper",         _amf3_double(float(role.get("copper", 100000)))),
+            ("gold",           _amf3_int(int(role.get("gold", 100000)))),
+            ("items",          _build_player_items_amf3()),
+            ("item_data",      _build_item_data()),
+        ]))
+
+    if "gemallcompose" in op_lower:
+        # 贝壳一键合成 (Wiki: 2合1 链式向上合成)
+        raw_lvl = 10
+        if isinstance(body, list) and len(body) > 2 and str(body[2]).isdigit():
+            raw_lvl = int(body[2])
+        elif isinstance(body, dict):
+            raw_lvl = int(body.get("3_maxLevel", body.get("maxLevel", 10)) or 10)
+        max_lvl = 10 if raw_lvl <= 1 else min(10, raw_lvl)
+        gem_compose_map: dict[int, int] = {}
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            for r_cid, r_next in conn.execute("SELECT cfg_item_id, gem_compose_id FROM cfg_item WHERE gem_compose_id > 0"):
+                gem_compose_map[int(r_cid)] = int(r_next)
+            conn.close()
+        except Exception:
+            pass
+        total_crafted = 0
+        for lvl in range(1, max_lvl):
+            lvl_counts: dict[int, int] = {}
+            for it in items:
+                cid = int(it.get("cfg_item_id", 0) or 0)
+                if gem_compose_map.get(cid, 0) > 0:
+                    gem_lvl = ((cid - 500001) % 10 + 1) if 500001 <= cid <= 500200 else 1
+                    if gem_lvl == lvl:
+                        lvl_counts[cid] = lvl_counts.get(cid, 0) + int(it.get("amount", 0) or 0)
+            for cid, total_amt in lvl_counts.items():
+                make_n = total_amt // 2
+                if make_n > 0:
+                    rem = make_n * 2
+                    for it in list(items):
+                        if int(it.get("cfg_item_id", 0) or 0) == cid and rem > 0:
+                            cur_amt = int(it.get("amount", 0) or 0)
+                            if cur_amt <= rem:
+                                rem -= cur_amt
+                                items.remove(it)
+                            else:
+                                it["amount"] = cur_amt - rem
+                                rem = 0
+                    _add_item_to_bag(gem_compose_map[cid], make_n)
+                    total_crafted += make_n
+        if total_crafted > 0:
+            _record_daily_action(28)
+            _save()
+            print(f"  [GEM.allCompose] max_lvl={max_lvl} crafted={total_crafted}", flush=True)
+        return _make_ack_message(correlation_id, _amf3_object([
+            ("error_code",     _amf3_int(-1 if total_crafted > 0 else 0)),
+            ("compose_result", _amf3_bool(total_crafted > 0)),
+            ("copper",         _amf3_double(float(role.get("copper", 100000)))),
+            ("gold",           _amf3_int(int(role.get("gold", 100000)))),
+            ("items",          _build_player_items_amf3()),
+            ("item_data",      _build_item_data()),
+        ]))
+
+    if "gemamount" in op_lower:
+        # 宝石镶嵌: [role_id, code, equip_id, gem_id, hole]
+        eq_id = gem_id = hole = 0
+        if isinstance(body, list) and len(body) >= 5:
+            eq_id, gem_id, hole = int(body[2] or 0), int(body[3] or 0), int(body[4] or 1)
+        elif isinstance(body, dict):
+            eq_id = int(body.get("3_equipId", body.get("equipId", 0)) or 0)
+            gem_id = int(body.get("4_gemId", body.get("gemId", 0)) or 0)
+            hole = int(body.get("5_hole", body.get("hole", 1)) or 1)
+        eq_item = next((it for it in items if int(it.get("item_id", 0)) == eq_id), None)
+        gem_item = next((it for it in items if int(it.get("item_id", 0)) == gem_id or int(it.get("cfg_item_id", 0)) == gem_id), None)
+        err_g = 0
+        if eq_item and gem_item and 1 <= hole <= 6:
+            hole_key = f"hole{hole}"
+            old_gem_cid = int(eq_item.get(hole_key, 0) or 0)
+            if old_gem_cid > 0:
+                _add_item_to_bag(old_gem_cid, 1)
+            new_gem_cid = int(gem_item.get("cfg_item_id", 0) or 0)
+            eq_item[hole_key] = new_gem_cid
+            gem_item["amount"] = int(gem_item.get("amount", 1) or 1) - 1
+            if gem_item["amount"] <= 0 and gem_item in items:
+                items.remove(gem_item)
+            err_g = -1
+            _save()
+            print(f"  [GEM.inlay] equip={eq_id} {hole_key} <- cfg={new_gem_cid}", flush=True)
+        return _build_item_response(correlation_id, error_code=err_g)
+
+    if "gemdismount" in op_lower:
+        # 宝石拆卸: [role_id, code, equip_id, hole]
+        eq_id = hole = 0
+        if isinstance(body, list) and len(body) >= 4:
+            eq_id, hole = int(body[2] or 0), int(body[3] or 1)
+        elif isinstance(body, dict):
+            eq_id = int(body.get("3_equipId", body.get("equipId", 0)) or 0)
+            hole = int(body.get("4_hole", body.get("hole", 1)) or 1)
+        eq_item = next((it for it in items if int(it.get("item_id", 0)) == eq_id), None)
+        err_g = 0
+        if eq_item and 1 <= hole <= 6:
+            hole_key = f"hole{hole}"
+            old_gem_cid = int(eq_item.get(hole_key, 0) or 0)
+            if old_gem_cid > 0:
+                _add_item_to_bag(old_gem_cid, 1)
+            eq_item[hole_key] = 0
+            err_g = -1
+            _save()
+            print(f"  [GEM.dismount] equip={eq_id} {hole_key} -> bag cfg={old_gem_cid}", flush=True)
+        return _build_item_response(correlation_id, error_code=err_g)
 
     if "haki" in op_lower:
         haki_list = [
@@ -7652,33 +9064,55 @@ def _build_task_submit_response(correlation_id: str, task_id: int, action: int =
     return _make_ack_message(correlation_id, _build_task_data(override_complete_task=last_comp_id))
 
 
-def dispatch_amf(payload: bytes, stamp: str) -> bytes:
+_POLL_THROTTLE_OPS = {
+    "FATE.FATE",
+    "ROLE.FATE",
+    "SCENE.SCENE",
+    "SCENE.ALLCOOLDOWN",
+    "GENERAL.GENERAL",
+    "GENERAL.TAVERN",
+    "MANOR.DOCKSEA",
+    "ACTIVITY.SKYLADDER",
+    "ACTIVITY.SKYBATTLECHECK",
+    "ACTIVITY.MAUSOLEUMCHECK",
+    "CAMP.RAIDSWEEPCHECK",
+}
+_POLL_LOG_STATE: dict[str, tuple[float, int]] = {}
+_POLL_LOG_LOCK = threading.Lock()
+_POLL_QUIET_TLS = threading.local()
+
+
+def _is_poll_quiet() -> bool:
+    return bool(getattr(_POLL_QUIET_TLS, "quiet", False))
+
+
+def _check_poll_throttle(op_key: str) -> tuple[bool, int]:
+    """Return (is_quiet, suppressed_count_to_report) for rapid client poll loops."""
+    now = time.monotonic()
+    with _POLL_LOG_LOCK:
+        last_ts, suppressed = _POLL_LOG_STATE.get(op_key, (0.0, 0))
+        if (now - last_ts) < 2.0:
+            _POLL_LOG_STATE[op_key] = (last_ts, suppressed + 1)
+            return True, 0
+        _POLL_LOG_STATE[op_key] = (now, 0)
+        return False, suppressed
+
+
+def dispatch_amf(payload: bytes, stamp: str, quiet_flag: list[bool] | None = None, http_path: str = "/messagebroker/amf") -> bytes:
 
     """Decode, log, and route an AMF POST body to the correct reply builder."""
-
-    CAPTURE_DIR.mkdir(exist_ok=True)
-
-    raw_path = CAPTURE_DIR / f"{stamp}.amf"
-
-    raw_path.write_bytes(payload)
-
-
 
     try:
 
         envelope = decode_envelope(payload)
 
-        json_path = CAPTURE_DIR / f"{stamp}.json"
-
-        json_path.write_text(json.dumps(envelope, ensure_ascii=False, default=str, indent=2), encoding="utf-8")
-
-        print(f"  decoded: {json_path.name}", flush=True)
-
     except Exception as exc:
 
+        CAPTURE_DIR.mkdir(exist_ok=True)
+        (CAPTURE_DIR / f"{stamp}.amf").write_bytes(payload)
         (CAPTURE_DIR / f"{stamp}.decode-error.txt").write_text(str(exc), encoding="utf-8")
 
-        print(f"  decode error: {exc}", flush=True)
+        print(f"POST {http_path}  {len(payload)}B  [{stamp}]\n  decode error: {exc}", flush=True)
 
         cid = str(uuid.uuid4()).upper()
 
@@ -7692,29 +9126,52 @@ def dispatch_amf(payload: bytes, stamp: str) -> bytes:
 
     body = _extract_body(envelope)
 
-    print(f"  operation: {operation!r}  correlation: {correlation_id[:8]}...", flush=True)
-
-
-
-    # CommandMessage ping
-    try:
-        v = envelope["bodies"][0]["value"]
-        if isinstance(v, list) and v:
-            v = v[0]
-        if isinstance(v, AMFObject):
-            v = plain(v)
-        if isinstance(v, dict) and v.get("$class") == "flex.messaging.messages.CommandMessage":
-            print("  -> ping ACK", flush=True)
-            return client_ping_reply(payload)
-    except Exception:
-        pass
+    op_key = operation.upper().strip()
+    if op_key.startswith("COM.ARTHUR.SERVER.NET.SERVICES.IMPL."):
+        op_short = op_key[len("COM.ARTHUR.SERVER.NET.SERVICES.IMPL."):]
+    else:
+        op_short = op_key
+    is_quiet = False
+    suppressed_prev = 0
+    if op_short in _POLL_THROTTLE_OPS or op_key in _POLL_THROTTLE_OPS:
+        is_quiet, suppressed_prev = _check_poll_throttle(op_short)
+    _POLL_QUIET_TLS.quiet = is_quiet
+    if quiet_flag is not None:
+        quiet_flag[:] = [is_quiet]
 
     try:
-        return _dispatch_operation(operation, correlation_id, body, envelope, payload)
-    except Exception as exc:
-        print(f"  [DISPATCH_CATCHALL] Error handling operation {operation!r}: {exc}", flush=True)
-        import traceback; traceback.print_exc()
-        return _build_simple_ack(correlation_id, code=0)
+        if not is_quiet:
+            CAPTURE_DIR.mkdir(exist_ok=True)
+            raw_path = CAPTURE_DIR / f"{stamp}.amf"
+            raw_path.write_bytes(payload)
+            json_path = CAPTURE_DIR / f"{stamp}.json"
+            json_path.write_text(json.dumps(envelope, ensure_ascii=False, default=str, indent=2), encoding="utf-8")
+            sup_note = f" (suppressed {suppressed_prev} rapid poll(s))" if suppressed_prev else ""
+            print(f"POST {http_path}  {len(payload)}B  [{stamp}]{sup_note}", flush=True)
+            print(f"  decoded: {json_path.name}", flush=True)
+            print(f"  operation: {operation!r}  correlation: {correlation_id[:8]}...", flush=True)
+
+        # CommandMessage ping
+        try:
+            v = envelope["bodies"][0]["value"]
+            if isinstance(v, list) and v:
+                v = v[0]
+            if isinstance(v, AMFObject):
+                v = plain(v)
+            if isinstance(v, dict) and v.get("$class") == "flex.messaging.messages.CommandMessage":
+                print("  -> ping ACK", flush=True)
+                return client_ping_reply(payload)
+        except Exception:
+            pass
+
+        try:
+            return _dispatch_operation(operation, correlation_id, body, envelope, payload)
+        except Exception as exc:
+            print(f"  [DISPATCH_CATCHALL] Error handling operation {operation!r}: {exc}", flush=True)
+            import traceback; traceback.print_exc()
+            return _build_simple_ack(correlation_id, code=0)
+    finally:
+        _POLL_QUIET_TLS.quiet = False
 
 
 def _handle_bot_request(operation: str, body: Any, correlation_id: str) -> bytes:
@@ -7988,21 +9445,33 @@ def _handle_challenge_request(operation: str, body: Any, correlation_id: str) ->
             ("gold",       _amf3_int(int(role.get("gold", 0)))),
         ]))
     if "BATTLE" in op_upper:
+        target_id = 1
+        if isinstance(body, list) and len(body) >= 3 and str(body[2]).isdigit():
+            target_id = max(1, min(7, int(body[2])))
+        elif isinstance(body, dict):
+            tid_raw = body.get("3_targetId") or body.get("targetId") or 1
+            if str(tid_raw).isdigit():
+                target_id = max(1, min(7, int(tid_raw)))
         _record_daily_action(12)
         role["prestige"] = int(role.get("prestige", 1000) or 1000) + 100
+        role.setdefault("challenge_winners", {})[str(target_id)] = int(role.get("role_id", 100001))
         _save()
-        return _build_battle_result_response(correlation_id, 10101, win=True)
-    lvl = max(10, int(role.get("level", 10) or 10))
+        return _build_battle_result_response(correlation_id, target_id, win=True, arena_mode=True)
+    warlord_cfg = [
+        ("亚尔丽塔擂主", 35), ("巴基擂主", 49), ("克洛擂主", 69), ("阿龙擂主", 89),
+        ("MR.3擂主", 99), ("路奇擂主", 109), ("莫利亚擂主", 120),
+    ]
+    c_winners = role.get("challenge_winners", {})
     ch_list = [_amf3_object([
         ("idx",         _amf3_int(i + 1)),
         ("name",        _amf3_string(n)),
-        ("level",       _amf3_int(lvl + i * 2)),
+        ("level",       _amf3_int(wlvl)),
         ("prize",       _amf3_int(10000 + i * 5000)),
         ("score",       _amf3_int(100 + i * 20)),
         ("replay_name", _amf3_string("")),
-        ("winner",      _amf3_int(0)),
+        ("winner",      _amf3_int(int(c_winners.get(str(i + 1), 0) or 0))),
         ("act_time",    _amf3_double(now_ts)),
-    ]) for i, n in enumerate(["亚尔丽塔擂主", "克洛擂主", "巴基擂主", "阿龙擂主"])]
+    ]) for i, (n, wlvl) in enumerate(warlord_cfg)]
     return _make_ack_message(correlation_id, _amf3_object([
         ("error_code",     _amf3_int(-1)),
         ("server_time",    _amf3_double(now_ts)),
@@ -8084,12 +9553,14 @@ def _handle_sea_bless_request(operation: str, correlation_id: str) -> bytes:
             role["sea_bless_end_time"] = end_ts
             _save()
     can_buy = end_ts <= now_ts
+    now_ms = float(int(time.time() * 1000))
+    end_ms = end_ts * 1000.0 if end_ts > 0 else 0.0
     return _make_ack_message(correlation_id, _amf3_object([
         ("error_code",     _amf3_int(-1)),
-        ("endTime",        _amf3_double(end_ts)),
+        ("endTime",        _amf3_double(end_ms)),
         ("seaBlessCanBuy", _amf3_bool(can_buy)),
         ("gold",           _amf3_int(int(role.get("gold", 0)))),
-        ("system_time",    _amf3_double(now_ts)),
+        ("system_time",    _amf3_double(now_ms)),
         ("invalidTime",    _amf3_double(0.0)),
     ]))
 
@@ -8461,35 +9932,195 @@ def _handle_mail_request(operation: str, body: Any, correlation_id: str) -> byte
 
 
 def _handle_raid_sweep_request(operation: str, body: Any, correlation_id: str) -> bytes:
-    """Handle CAMP.raidSweep / raidSweepCheck / raidSweepCancle / raidSweepSpike matching opRaidSweep (Daily #19)."""
+    """Handle CAMP.raidSweep / raidSweepCheck / raidSweepCancle / raidSweepSpike matching OPDataManager::opRaidSweep."""
+    import random
     role = _get_role()
     op_upper = operation.upper()
     raid_id = int(role.get("current_raid_id", 3001) or 3001)
     if isinstance(body, list) and len(body) > 2 and str(body[2]).isdigit():
         raid_id = int(body[2])
-    if "SPIKE" in op_upper:
-        _spend_gold(role, 10)
-    is_passive = ("CHECK" in op_upper or "CANCLE" in op_upper or "CANCEL" in op_upper)
-    if not is_passive:
-        role["copper"] = min(999999999.0, float(role.get("copper", 100000)) + 20000.0)
-        role["prestige"] = int(role.get("prestige", 1000) or 1000) + 500
-        _grant_role_exp(role, 10000)
+    elif isinstance(body, dict):
+        raid_id = int(body.get("3_raidId", body.get("raidId", raid_id)) or raid_id)
+
+    is_check = "CHECK" in op_upper
+    is_cancel = ("CANCLE" in op_upper or "CANCEL" in op_upper)
+    is_spike = "SPIKE" in op_upper
+    all_rewards_amf = []
+    sum_exp = 0
+    total_copper = 0
+    total_exploit = 0
+    beat_cnt = 0
+
+    def _settle_sweep(target_rid: int) -> None:
+        nonlocal sum_exp, total_copper, total_exploit, beat_cnt
+        armies = []
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            conn.row_factory = sqlite3.Row
+            armies = conn.execute(
+                "SELECT cfg_army_id, reward_experience, reward_exploit, reward_item, drop_ratio FROM cfg_raid_army WHERE cfg_raid_id = ? ORDER BY CAST([order] AS INT)",
+                (target_rid,)
+            ).fetchall()
+            conn.close()
+        except Exception as e:
+            print(f"  [RAID_SWEEP] db err: {e}", flush=True)
+
+        if not armies:
+            armies = [{"cfg_army_id": target_rid * 10 + 1, "reward_experience": 20000, "reward_exploit": 250, "reward_item": 300041, "drop_ratio": 0.4}]
+
+        RAID_SWEEP_CHEST_POOLS = {
+            3001: [300003, 300004, 300005, 300006, 300007, 300008, 300219, 300033, 300038, 300039, 300040, 300041, 300224],
+            3002: [300009, 300010, 300011, 300012, 300013, 300014, 300220, 300034, 300038, 300039, 300040, 300041, 300224],
+            3003: [300015, 300016, 300017, 300018, 300019, 300020, 300221, 300035, 300038, 300039, 300040, 300041, 300224],
+            3004: [300021, 300022, 300023, 300024, 300025, 300026, 300222, 300036, 300038, 300039, 300040, 300041, 300224],
+            3005: [300027, 300028, 300029, 300030, 300031, 300032, 300223, 300037, 300038, 300039, 300040, 300041, 300224],
+            3006: [300027, 300028, 300029, 300030, 300031, 300032, 300223, 300037, 300038, 300039, 300040, 300041, 300224],
+        }
+        RAID_SCROLL_ONLY = {
+            3001: [300003, 300004, 300005, 300006, 300007, 300008, 300219],
+            3002: [300009, 300010, 300011, 300012, 300013, 300014, 300220],
+            3003: [300015, 300016, 300017, 300018, 300019, 300020, 300221],
+            3004: [300021, 300022, 300023, 300024, 300025, 300026, 300222],
+            3005: [300027, 300028, 300029, 300030, 300031, 300032, 300223],
+            3006: [300027, 300028, 300029, 300030, 300031, 300032, 300223],
+        }
+        chest_pool = RAID_SWEEP_CHEST_POOLS.get(target_rid, RAID_SWEEP_CHEST_POOLS[3001])
+        scroll_pool = RAID_SCROLL_ONLY.get(target_rid, RAID_SCROLL_ONLY[3001])
+
+        cs = role.setdefault("camp_stars", {})
+        army_ids_in_raid = []
+        for row in armies:
+            aid = int(row["cfg_army_id"])
+            army_ids_in_raid.append(aid)
+            exp_v = int(row["reward_experience"] or 20000)
+            exp_l = int(row["reward_exploit"] or 250)
+            cop_v = exp_v * 2
+            item_v = int(row["reward_item"] or 0)
+            ratio_v = float(row["drop_ratio"] or 0.4)
+            got_item = item_v if (item_v > 0 and random.random() <= max(ratio_v, 0.5)) else 0
+            if got_item > 0:
+                _add_item_to_bag(got_item, 1)
+            sum_exp += exp_v
+            total_copper += cop_v
+            total_exploit += exp_l
+            beat_cnt += 1
+            all_rewards_amf.append(_amf3_object([
+                ("reward_experience",           _amf3_int(exp_v)),
+                ("reward_exploit",              _amf3_int(exp_l)),
+                ("reward_copper",               _amf3_int(cop_v)),
+                ("reward_gold",                 _amf3_int(0)),
+                ("reward_jump_wand",            _amf3_int(0)),
+                ("reward_item",                 _amf3_int(got_item)),
+                ("reward_package_item",         _amf3_int(0)),
+                ("reward_perfect_copper",       _amf3_int(0)),
+                ("reward_perfect_gold",         _amf3_int(0)),
+                ("reward_perfect_jump_wand",    _amf3_int(0)),
+                ("reward_perfect_item",         _amf3_int(0)),
+                ("reward_perfect_package_item", _amf3_int(0)),
+            ]))
+
+        # Auto-claim remaining 40% & 100% chests and reset raid progress cleanly
+        claimed_tiers = role.setdefault("raid_reward_claimed_tiers", {})
+        chest_copper = 0
+        chest_gold = 0
+        chest_items = []
+        for t_key, c_amt, g_amt, c_pool in (("40", 50000, 10, chest_pool), ("100", 100000, 20, scroll_pool)):
+            if not claimed_tiers.get(f"{target_rid}_{t_key}", False):
+                c_item = random.choice(c_pool)
+                _add_item_to_bag(c_item, 1)
+                chest_copper += c_amt
+                chest_gold += g_amt
+                chest_items.append(c_item)
+        if chest_copper > 0 or chest_gold > 0 or chest_items:
+            total_copper += chest_copper
+            role["gold"] = int(role.get("gold", 100000)) + chest_gold
+            all_rewards_amf.append(_amf3_object([
+                ("reward_experience",           _amf3_int(0)),
+                ("reward_exploit",              _amf3_int(0)),
+                ("reward_copper",               _amf3_int(chest_copper)),
+                ("reward_gold",                 _amf3_int(chest_gold)),
+                ("reward_jump_wand",            _amf3_int(0)),
+                ("reward_item",                 _amf3_int(chest_items[0] if len(chest_items) > 0 else 0)),
+                ("reward_package_item",         _amf3_int(chest_items[1] if len(chest_items) > 1 else 0)),
+                ("reward_perfect_copper",       _amf3_int(chest_copper)),
+                ("reward_perfect_gold",         _amf3_int(chest_gold)),
+                ("reward_perfect_jump_wand",    _amf3_int(0)),
+                ("reward_perfect_item",         _amf3_int(chest_items[1] if len(chest_items) > 1 else (chest_items[0] if chest_items else 0))),
+                ("reward_perfect_package_item", _amf3_int(0)),
+            ]))
+
+        # Reset dungeon progress after sweep finishes so player can re-run immediately
+        for aid in army_ids_in_raid:
+            cs[str(aid)] = 0
+        claimed_tiers.pop(f"{target_rid}_40", None)
+        claimed_tiers.pop(f"{target_rid}_100", None)
+        role.setdefault("raid_reward_claimed", {}).pop(str(target_rid), None)
+        role["pending_raid_reward"] = False
+        role.pop("pending_raid_tier", None)
+        role.pop("pending_raid_item", None)
+
+        role["copper"] = min(999999999.0, float(role.get("copper", 100000)) + float(total_copper))
+        role["exploit"] = int(role.get("exploit", 1000) or 1000) + total_exploit
+        role["prestige"] = int(role.get("prestige", 1000) or 1000) + total_exploit
+        _grant_role_exp(role, sum_exp)
+        role.setdefault("finished_raids", [])
+        if target_rid not in role["finished_raids"]:
+            role["finished_raids"].append(target_rid)
         _record_daily_action(19)
+        role["raid_sweep_id"] = 0
+        role["raid_sweep_end_ts"] = 0.0
         _save()
+        print(f"  [RAID_SWEEP] settled & reset raid_id={target_rid} beat={beat_cnt} exp+{sum_exp} copper+{total_copper} chests={chest_items}", flush=True)
+
+    now = time.time()
+    active_rid = int(role.get("raid_sweep_id", 0) or 0)
+    end_ts = float(role.get("raid_sweep_end_ts", 0.0) or 0.0)
+    if is_cancel:
+        role["raid_sweep_id"] = 0
+        role["raid_sweep_end_ts"] = 0.0
+        _save()
+        active_rid = 0
+        rem_sec = 0
+    elif is_spike:
+        _spend_gold(role, 10)
+        target_rid = active_rid if active_rid > 0 else raid_id
+        _settle_sweep(target_rid)
+        active_rid = 0
+        rem_sec = 0
+    elif is_check:
+        if active_rid > 0:
+            if now >= end_ts:
+                _settle_sweep(active_rid)
+                active_rid = 0
+                rem_sec = 0
+            else:
+                rem_sec = max(1, int(end_ts - now + 0.999))
+        else:
+            rem_sec = 0
+    else:
+        # Start timed sweep (10s duration) so UI displays progress and completes cleanly
+        role["raid_sweep_id"] = raid_id
+        role["raid_sweep_end_ts"] = now + 10.0
+        _save()
+        active_rid = raid_id
+        rem_sec = 10
+        print(f"  [RAID_SWEEP] started raid_id={raid_id} cooldown={rem_sec}s", flush=True)
+
     return _make_ack_message(correlation_id, _amf3_object([
         ("error_code",                  _amf3_int(-1)),
         ("level",                       _amf3_int(int(role.get("level", 1)))),
-        ("raid_sweep_id",               _amf3_int(0)),
-        ("raid_sweep_cooldown",         _amf3_double(0.0)),
+        ("raid_sweep_id",               _amf3_int(active_rid)),
+        ("raid_sweep_cooldown",         _amf3_int(rem_sec)),
+        ("server_time",                 _amf3_double(float(int(time.time() * 1000)))),
         ("copper",                      _amf3_double(float(role.get("copper", 100000)))),
         ("gold",                        _amf3_int(int(role.get("gold", 0)))),
         ("action_point",                _amf3_int(int(role.get("action_point", 100)))),
-        ("sum_experience",              _amf3_int(10000)),
-        ("beat_count",                  _amf3_int(1)),
-        ("all_rewards",                 _amf3_array([])),
-        ("reward_experience",           _amf3_int(10000)),
-        ("reward_exploit",              _amf3_int(500)),
-        ("reward_copper",               _amf3_int(20000)),
+        ("sum_experience",              _amf3_int(sum_exp)),
+        ("beat_count",                  _amf3_int(beat_cnt)),
+        ("all_rewards",                 _amf3_array(all_rewards_amf)),
+        ("reward_experience",           _amf3_int(sum_exp)),
+        ("reward_exploit",              _amf3_int(total_exploit)),
+        ("reward_copper",               _amf3_int(total_copper)),
         ("reward_gold",                 _amf3_int(0)),
         ("reward_jump_wand",            _amf3_int(0)),
         ("reward_item",                 _amf3_int(0)),
@@ -8499,6 +10130,149 @@ def _handle_raid_sweep_request(operation: str, body: Any, correlation_id: str) -
         ("reward_perfect_jump_wand",    _amf3_int(0)),
         ("reward_perfect_item",         _amf3_int(0)),
         ("reward_perfect_package_item", _amf3_int(0)),
+    ]))
+
+
+def _handle_camp_bot_request(operation: str, body: Any, correlation_id: str) -> bytes:
+    """Handle CAMP.campBotStart / campBotCheck / campBotCancel / campBotSpike matching OPDataManager::onCampBotInfo."""
+    import random
+    role = _get_role()
+    op_upper = operation.upper()
+    camp_id = int(role.get("current_camp_id", 1001) or 1001)
+    army_id = 0
+    bot_count = 1
+    if isinstance(body, list):
+        if len(body) > 2 and str(body[2]).isdigit():
+            val = int(body[2])
+            if val >= 10000:
+                army_id = val
+            else:
+                camp_id = val
+        if len(body) > 3 and str(body[3]).isdigit():
+            val3 = int(body[3])
+            if val3 >= 10000:
+                army_id = val3
+            elif 1 <= val3 <= 100:
+                bot_count = val3
+        if len(body) > 4 and str(body[4]).isdigit():
+            bot_count = max(1, min(50, int(body[4])))
+    elif isinstance(body, dict):
+        camp_id = int(body.get("3_campId", body.get("campId", camp_id)) or camp_id)
+        army_id = int(body.get("4_armyId", body.get("armyId", 0)) or 0)
+        bot_count = max(1, int(body.get("5_count", body.get("count", 1)) or 1))
+
+    if army_id == 0:
+        armies = _get_camp_army_list(camp_id)
+        army_id = armies[-1][0] if armies else 10101
+
+    reward_exp = 0
+    reward_exploit = 0
+    reward_item = 0
+    reward_item_count = 0
+    is_passive = ("CHECK" in op_upper or "CANCEL" in op_upper or "CANCLE" in op_upper)
+
+    if not is_passive:
+        if "SPIKE" in op_upper:
+            _spend_gold(role, 10)
+        exp_per = 1500
+        exp_l_per = 50
+        drop_item = 0
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            row = conn.execute(
+                "SELECT reward_experience, reward_exploit, reward_item, cfg_camp_id FROM cfg_army WHERE cfg_army_id = ?",
+                (army_id,),
+            ).fetchone()
+            conn.close()
+            if row:
+                exp_per = int(row[0] or 1500)
+                exp_l_per = int(row[1] or 50)
+                drop_item = int(row[2] or 0)
+                if row[3]:
+                    camp_id = int(row[3])
+        except Exception:
+            pass
+        reward_exp = exp_per * bot_count
+        reward_exploit = exp_l_per * bot_count
+        reward_copper = reward_exp * 2
+        if drop_item > 0:
+            reward_item = drop_item
+            reward_item_count = max(1, bot_count // 2)
+            _add_item_to_bag(reward_item, reward_item_count)
+        role["copper"] = min(999999999.0, float(role.get("copper", 100000)) + float(reward_copper))
+        role["exploit"] = int(role.get("exploit", 1000) or 1000) + reward_exploit
+        _grant_role_exp(role, reward_exp)
+        _record_daily_action(15)
+        _save()
+        print(f"  [CAMP_BOT] camp={camp_id} army={army_id} count={bot_count} exp+{reward_exp} copper+{reward_copper}", flush=True)
+
+    return _make_ack_message(correlation_id, _amf3_object([
+        ("error_code",        _amf3_int(-1)),
+        ("copper",            _amf3_double(float(role.get("copper", 100000)))),
+        ("action_point",      _amf3_int(int(role.get("action_point", 100)))),
+        ("camp_bot_id",       _amf3_int(0)),
+        ("army_bot_id",       _amf3_int(0)),
+        ("camp_bot_count",    _amf3_int(0 if is_passive else bot_count)),
+        ("bot_count",         _amf3_int(0 if is_passive else bot_count)),
+        ("camp_bot_cooldown", _amf3_double(0.0)),
+        ("max_experience",    _amf3_int(reward_exp)),
+        ("reward_experience", _amf3_int(reward_exp)),
+        ("reward_exploit",    _amf3_int(reward_exploit)),
+        ("reward_item",       _amf3_int(reward_item)),
+        ("reward_item_count", _amf3_int(reward_item_count)),
+        ("server_time",       _amf3_double(float(int(time.time())))),
+    ]))
+
+
+def _handle_join_nation(body: Any, correlation_id: str) -> bytes:
+    """Handle roleService.joinNation (0xa9) from CDlgJoinCamp — set nation & advance task 100038/100039."""
+    import random
+    role = _get_role()
+    nation = 0
+    if isinstance(body, list) and len(body) > 2 and str(body[2]).isdigit():
+        nation = int(body[2])
+    elif isinstance(body, dict):
+        nation = int(body.get("3_nation", body.get("nation", 0)) or 0)
+    elif isinstance(body, str) and "{" in body:
+        try:
+            d = json.loads(body.replace(",}", "}"))
+            nation = int(d.get("3_nation", d.get("nation", 0)) or 0)
+        except Exception:
+            pass
+
+    if nation not in (1, 2):
+        nation = random.choice([1, 2])
+    role["nation"] = nation
+
+    # Advance task 100038 (阵营选择) / 100039 (最终选择) -> 110001 (东海) or 120001 (西海)
+    cur_t = int(role.get("current_task", 0) or 0)
+    if cur_t == 100038:
+        _complete_current_task()
+        cur_t = int(role.get("current_task", 0) or 0)
+    if cur_t == 100039:
+        role["task_completed"] = True
+        _complete_current_task()
+
+    target_scene = 3002 if nation == 2 else 3001
+    target_x = 33 if nation == 2 else 251
+    target_y = 292 if nation == 2 else 345
+    role["scene_id"] = target_scene
+    role["scene_x"] = target_x
+    role["scene_y"] = target_y
+    unlocked = role.setdefault("unlocked_scenes", [2001, 2002, 2003, 2004])
+    if target_scene not in unlocked:
+        unlocked.append(target_scene)
+    _save()
+    print(f"  [JOIN_NATION] nation={nation} -> task={role.get('current_task')} scene={target_scene} ({target_x},{target_y})", flush=True)
+
+    return _make_ack_message(correlation_id, _amf3_object([
+        ("error_code", _amf3_int(-1)),
+        ("nation",     _amf3_int(nation)),
+        ("scene_id",   _amf3_int(target_scene)),
+        ("scene_x",    _amf3_int(target_x)),
+        ("scene_y",    _amf3_int(target_y)),
+        ("role_data",  _build_role_data()),
+        ("task_data",  _build_task_data()),
     ]))
 
 
@@ -8656,6 +10430,8 @@ def _dispatch_operation(operation: str, correlation_id: str, body: Any, envelope
             return _handle_skyladder_or_arena(operation, body, correlation_id)
         if "VIEWTARGET" in op_last:
             return _build_role_response(correlation_id)
+        if "JOINNATION" in op_last or "NATION" in op_last:
+            return _handle_join_nation(body, correlation_id)
 
 
 
@@ -8749,7 +10525,8 @@ def _dispatch_operation(operation: str, correlation_id: str, body: Any, envelope
                 # 场景内移动寻路: b2 是 target_x, b3 是 target_y
                 tx = b2 if b2 > 0 else role.get("scene_x", 361)
                 ty = b3 if b3 > 0 else role.get("scene_y", 35)
-                print(f"  -> player move in scene {cur_sid} to ({tx}, {ty})", flush=True)
+                if not _is_poll_quiet():
+                    print(f"  -> player move in scene {cur_sid} to ({tx}, {ty})", flush=True)
                 return _build_scene_response(correlation_id, cur_sid, tx, ty)
 
         if op_name == "CHANGE":
@@ -8784,7 +10561,8 @@ def _dispatch_operation(operation: str, correlation_id: str, body: Any, envelope
             return _build_npc_response(correlation_id, npc_id)
 
         if "ALLCOOLDOWN" in op_name:
-            print(f"  -> scene {op_name.lower()} (cooldown refreshed, can_forge=True)", flush=True)
+            if not _is_poll_quiet():
+                print(f"  -> scene {op_name.lower()} (cooldown refreshed, can_forge=True)", flush=True)
             return _build_cooldown_response(correlation_id)
 
         if "SEACHEST" in op_name:
@@ -8819,17 +10597,8 @@ def _dispatch_operation(operation: str, correlation_id: str, body: Any, envelope
             return _handle_raid_sweep_request(operation, body, correlation_id)
 
         if "CAMPBOT" in op_name:
-            role = _get_role()
-            if "START" in op_name or "SPIKE" in op_name:
-                if "SPIKE" in op_name:
-                    _spend_gold(role, 10)
-                _grant_role_exp(role, 5000)
-                role["copper"] = min(999999999.0, float(role.get("copper", 100000)) + 10000.0)
-                _record_daily_action(15)
-                _save()
-            camp_id = int(body[2]) if isinstance(body, list) and len(body) > 2 and str(body[2]).isdigit() else 1001
-            print(f"  -> camp bot handler {op_name} cid={camp_id}", flush=True)
-            return _build_camp_info_response(correlation_id, camp_id)
+            print(f"  -> camp bot handler {op_name}", flush=True)
+            return _handle_camp_bot_request(operation, body, correlation_id)
 
         if "RAIDCHECK" in op_name:
             print("  -> raid check info (EnterCopyWarPanel)", flush=True)
@@ -8864,7 +10633,12 @@ def _dispatch_operation(operation: str, correlation_id: str, body: Any, envelope
             for aid, _ in _get_camp_army_list(rid):
                 cs.pop(str(aid), None)
             role.setdefault("raid_reward_claimed", {}).pop(str(rid), None)
+            tiers = role.setdefault("raid_reward_claimed_tiers", {})
+            tiers.pop(f"{rid}_40", None)
+            tiers.pop(f"{rid}_100", None)
             role["pending_raid_reward"] = False
+            role.pop("pending_raid_tier", None)
+            role.pop("pending_raid_item", None)
             _save()
             print(f"  -> raid leave/reset raid_id={rid} cleared stars & reward state", flush=True)
             return _build_raid_check_response(correlation_id)
@@ -8952,25 +10726,32 @@ def _dispatch_operation(operation: str, correlation_id: str, body: Any, envelope
             return _handle_pet_request(operation, body, correlation_id)
 
         if "SKILLAWAKEN" in op_name.upper():
-            # 船员技能槽解锁/领悟 — body=[role_id, cfg_skill_id_or_empty, general_id, slot_idx]
+            # 船员/主角被动技能领悟 — body=[role_id, cfg_skill_id_or_empty, general_id, slot_idx]
             role = _get_role()
-            role.setdefault("skill_point", 50)
-            if role["skill_point"] <= 0:
-                role["skill_point"] = 50
-            role.setdefault("awakened_skills", {})  # {general_id_str: {slot_idx: cfg_skill_id}}
+            role.setdefault("awakened_skills", {})  # {general_id_str: {slot_idx: {"cfg_skill_id": id, "level": lv}}}
+
+            def _is_proto(gid_val: int) -> bool:
+                gid_i = int(gid_val or 0)
+                pfig = int(role.get("figure", 1008) or 1008)
+                if pfig < 1000:
+                    pfig = FIGURE_MAP.get(pfig, 1008)
+                pcfg = int((PROTAGONIST_CONFIG.get(pfig) or {}).get("cfg_id", 0))
+                if gid_i == pfig or (pcfg > 0 and gid_i == pcfg):
+                    return True
+                if any(int(gg.get("general_id", 0) or 0) == gid_i for gg in role.get("generals", [])):
+                    return False
+                return gid_i in PROTAGONIST_CONFIG
 
             gen_id = None
             slot_idx = None
             client_picked_skill = None
             if isinstance(body, list):
-                print(f"  [skillAwaken] DUMP body={body}", flush=True)
                 if len(body) >= 4:
                     try:
                         gen_id = int(body[2])
                         slot_idx = int(body[3])
                     except (ValueError, TypeError):
                         pass
-                # body[1] 可能是客户端面板选的 cfg_skill_id（空字符串=没选=随机）
                 if len(body) >= 2:
                     b1 = body[1]
                     if isinstance(b1, int) and b1 > 1000:
@@ -8978,45 +10759,51 @@ def _dispatch_operation(operation: str, correlation_id: str, body: Any, envelope
                     elif isinstance(b1, str) and b1.isdigit() and int(b1) > 1000:
                         client_picked_skill = int(b1)
 
-            print(f"  [skillAwaken] gen={gen_id}, slot={slot_idx}, client_picked={client_picked_skill}", flush=True)
-
-            skill_id = 0
             if gen_id and slot_idx:
+                is_proto = _is_proto(gen_id)
+                comp_lvl = int(role.get("level", 1) or 1)
+                if not is_proto:
+                    for g in role.get("generals", []):
+                        if int(g.get("general_id", 0)) == gen_id:
+                            comp_lvl = int(g.get("level", 1) or 1)
+                            break
+                avail_sp = int(role.get("skill_point", 0) or 0) if is_proto else _calc_companion_skill_points(role, gen_id, comp_lvl)
+                if avail_sp <= 0:
+                    print(f"  [skillAwaken] gen={gen_id} insufficient skill_point ({avail_sp})", flush=True)
+                    return _build_skill_awaken_response(correlation_id, gen_id, 0)
+
                 aw_key = str(gen_id)
                 role["awakened_skills"].setdefault(aw_key, {})
 
-                # ★ 收集已解锁的技能，exclude 掉避免重复
                 existing_skills = set()
-                if aw_key in role["awakened_skills"]:
-                    for sidx, sinfo in role["awakened_skills"][aw_key].items():
-                        if str(sidx) != str(slot_idx):
-                            existing_skills.add(sinfo.get("cfg_skill_id") if isinstance(sinfo, dict) else int(sinfo))
-                print(f"  [skillAwaken] excluding existing: {existing_skills}", flush=True)
+                for sidx, sinfo in role["awakened_skills"][aw_key].items():
+                    if str(sidx) != str(slot_idx):
+                        existing_skills.add(sinfo.get("cfg_skill_id") if isinstance(sinfo, dict) else int(sinfo))
 
-                # ★ 客户端选了就用客户端的，没选才随机
-                if client_picked_skill:
-                    skill_id = client_picked_skill
-                    print(f"  [skillAwaken] using CLIENT-PICKED skill {skill_id}", flush=True)
-                else:
-                    skill_id = _pick_skill_for_slot(gen_id, slot_idx, exclude=existing_skills)
-                    print(f"  [skillAwaken] random skill {skill_id}", flush=True)
+                # 校验客户端传入的技能是否为对应职业的已开启被动技能，禁止主动/跨职业技能写入被动栏
+                g_job, g_starter = _resolve_general_job_and_starter(gen_id)
+                valid_job_skills = set(_get_valid_job_passives(g_job, g_starter))
+                valid_client_skill = int(client_picked_skill) if (client_picked_skill and int(client_picked_skill) in valid_job_skills) else 0
+
+                skill_id = valid_client_skill if valid_client_skill else _pick_skill_for_slot(gen_id, slot_idx, exclude=existing_skills)
+                if skill_id <= 0:
+                    return _build_skill_awaken_response(correlation_id, gen_id, 0)
 
                 role["awakened_skills"][aw_key][str(slot_idx)] = {"cfg_skill_id": skill_id, "level": 1}
-                role["skill_point"] = max(0, role["skill_point"] - 1)
-                print(f"  [skillAwaken] general {gen_id} slot {slot_idx} → skill {skill_id} (level=1, sp={role['skill_point']})", flush=True)
+                if is_proto:
+                    role["skill_point"] = max(0, avail_sp - 1)
                 _save()
+                new_sp = role["skill_point"] if is_proto else _calc_companion_skill_points(role, gen_id, comp_lvl)
+                print(f"  [skillAwaken] gen={gen_id} slot={slot_idx} -> skill {skill_id} (lv=1, sp={new_sp})", flush=True)
                 return _build_skill_awaken_response(correlation_id, gen_id, skill_id)
-            else:
-                print(f"  [skillAwaken] PARSE FAILED body={body}", flush=True)
 
             _save()
             return _build_general_response(correlation_id)
 
         if "SKILLCLEAN" in op_name.upper() or "CLEAN" in op_name.upper():
-            # 重置技能 — 只清空客户端点击的那个槽位，返还 1 点 skill_point
+            # 重置单个技能槽并按原技能等级全额返还技能点
             role = _get_role()
             role.setdefault("awakened_skills", {})
-            print(f"  [skillClean] DUMP body={body}", flush=True)
             gen_id = None
             slot_idx = None
             if isinstance(body, list) and len(body) >= 4:
@@ -9031,74 +10818,104 @@ def _dispatch_operation(operation: str, correlation_id: str, body: Any, envelope
                     slot_idx = int(body.get("slot", body.get("slot_idx", -1)))
                 except (ValueError, TypeError):
                     pass
-            print(f"  [skillClean] gen={gen_id}, slot={slot_idx}", flush=True)
             freed = 0
             if gen_id is not None and slot_idx is not None and str(gen_id) in role["awakened_skills"]:
                 slots = role["awakened_skills"][str(gen_id)]
+                removed = None
                 if str(slot_idx) in slots:
-                    del slots[str(slot_idx)]
-                    freed = 1
+                    removed = slots.pop(str(slot_idx))
                 elif slot_idx in slots:
-                    del slots[slot_idx]
-                    freed = 1
+                    removed = slots.pop(slot_idx)
+                if removed is not None:
+                    freed = max(1, int(removed.get("level", 1))) if isinstance(removed, dict) else 1
                 if not slots:
                     del role["awakened_skills"][str(gen_id)]
-            if not freed:
-                # 兜底：解析失败时按旧逻辑清空全部（避免卡住无法重置）
-                freed = sum(len(slots) for slots in role["awakened_skills"].values())
-                role["awakened_skills"] = {}
-            role["skill_point"] = role.get("skill_point", 50) + freed
-            _save()
-            print(f"  -> skillClean OK (gen={gen_id}, slot={slot_idx}, freed {freed} skill_point, total={role['skill_point']})", flush=True)
+            if freed > 0:
+                pfig_c = int(role.get("figure", 1008) or 1008)
+                if pfig_c < 1000:
+                    pfig_c = FIGURE_MAP.get(pfig_c, 1008)
+                pcfg_c = int((PROTAGONIST_CONFIG.get(pfig_c) or {}).get("cfg_id", 0))
+                is_proto_clean = (gen_id in (pfig_c, pcfg_c)) or (
+                    gen_id in PROTAGONIST_CONFIG and not any(int(gg.get("general_id", 0) or 0) == gen_id for gg in role.get("generals", []))
+                )
+                if is_proto_clean:
+                    role["skill_point"] = int(role.get("skill_point", 0) or 0) + freed
+                if int(role.get("gold", 0) or 0) >= 50:
+                    _spend_gold(role, 50)
+                _save()
+            print(f"  -> skillClean OK (gen={gen_id}, slot={slot_idx}, freed={freed})", flush=True)
             return _build_skill_awaken_response(correlation_id, gen_id or 1001, 0)
 
         if "SKILLUP" in op_name.upper():
-            # 技能升级 — 正确解析 body 并更新 skill level
+            # 被动技能强化升级（兼容主角与所有招募船员）
             role = _get_role()
             role.setdefault("awakened_skills", {})
-            print(f"  [skillUp] body dump: body={body}", flush=True)
 
             general_id = None
-            target_slot = None    # slot_idx (2 或 3)
-            target_skill_id = None # cfg_skill_id
-            level_delta = 1       # 默认升 1 级
+            target_slot = None
+            target_skill_id = None
+            level_delta = 1
+            known_comp_ids = {int(g.get("general_id", 0)) for g in role.get("generals", [])}
+            known_comp_ids.update(int(k) for k in role["awakened_skills"].keys() if str(k).isdigit())
 
             if isinstance(body, list):
-                for i, item in enumerate(body):
-                    print(f"    body[{i}] = {item!r} (type={type(item).__name__})", flush=True)
-                # 尝试多种格式解析
-                # 格式1: [role_id, '', general_id, slot_idx, new_level]
-                # 格式2: [role_id, cfg_skill_id, general_id, slot_idx]
-                # 格式3: [role_id, '', general_id, cfg_skill_id]
-                for i, item in enumerate(body):
-                    if isinstance(item, int):
-                        if item in PROTAGONIST_CONFIG:
-                            general_id = item
-                        elif item in (2, 3):
-                            target_slot = item
-                        elif item > 1000:
-                            target_skill_id = item
-                        elif i == 4 and item >= 2:
-                            level_delta = item
+                if len(body) >= 3:
+                    try:
+                        cand_gen = int(body[2])
+                        if cand_gen in PROTAGONIST_CONFIG or cand_gen in known_comp_ids:
+                            general_id = cand_gen
+                    except (ValueError, TypeError):
+                        pass
+                if len(body) >= 4:
+                    try:
+                        cand_slot = int(body[3])
+                        if 1 <= cand_slot <= 10:
+                            target_slot = cand_slot
+                        elif cand_slot > 1000:
+                            target_skill_id = cand_slot
+                    except (ValueError, TypeError):
+                        pass
+                if len(body) >= 2:
+                    try:
+                        b1 = int(body[1])
+                        if b1 > 1000:
+                            target_skill_id = b1
+                    except (ValueError, TypeError):
+                        pass
+                if len(body) >= 5:
+                    try:
+                        b4 = int(body[4])
+                        if b4 >= 2:
+                            level_delta = b4
+                    except (ValueError, TypeError):
+                        pass
+                if general_id is None:
+                    for i, item in enumerate(body):
+                        if isinstance(item, int):
+                            if item in PROTAGONIST_CONFIG or item in known_comp_ids:
+                                general_id = item
+                            elif item in (2, 3, 4, 5) and target_slot is None:
+                                target_slot = item
+                            elif item > 1000 and target_skill_id is None:
+                                target_skill_id = item
             elif isinstance(body, dict):
                 general_id = int(body.get("general_id", body.get("generalId", 0))) or None
                 target_skill_id = int(body.get("skill_id", body.get("cfg_skill_id", body.get("skillId", 0)))) or None
                 target_slot = int(body.get("slot_idx", body.get("slotIdx", 0))) or None
 
-            print(f"  [skillUp] parsed: general_id={general_id}, slot={target_slot}, skill_id={target_skill_id}", flush=True)
-
-            # 找到对应 general 的 skill 并升级
+            upgraded_skill = 0
             if general_id:
                 aw_key = str(general_id)
                 role["awakened_skills"].setdefault(aw_key, {})
                 slots = role["awakened_skills"][aw_key]
 
                 found_slot = None
-                # 优先用 slot 定位
-                if target_slot and target_slot in slots:
-                    found_slot = target_slot
-                # 否则用 skill_id 定位
-                elif target_skill_id:
+                if target_slot is not None:
+                    if str(target_slot) in slots:
+                        found_slot = str(target_slot)
+                    elif target_slot in slots:
+                        found_slot = target_slot
+                if found_slot is None and target_skill_id:
                     for sidx, entry in slots.items():
                         sid = entry.get("cfg_skill_id", entry) if isinstance(entry, dict) else entry
                         if int(sid) == int(target_skill_id):
@@ -9109,37 +10926,44 @@ def _dispatch_operation(operation: str, correlation_id: str, body: Any, envelope
                     entry = slots[found_slot]
                     if isinstance(entry, dict):
                         old_level = int(entry.get("level", 1))
-                        new_level = old_level + level_delta
-                        entry["cfg_skill_id"] = int(entry.get("cfg_skill_id", 0))
+                        sid_val = int(entry.get("cfg_skill_id", 0))
                     else:
-                        # 旧格式兼容
                         old_level = 1
-                        new_level = 1 + level_delta
-                        slots[found_slot] = {"cfg_skill_id": int(entry), "level": new_level}
+                        sid_val = int(entry)
+                        slots[found_slot] = {"cfg_skill_id": sid_val, "level": 1}
+                        entry = slots[found_slot]
 
-                    # ★ 限制最高 10 级（客户端超过 10 会打不开技能页面）
-                    if new_level > 10:
-                        print(f"  [skillUp] level {new_level} exceeds max 10, capping at 10", flush=True)
-                        new_level = 10
-                        level_delta = new_level - old_level
-                        if level_delta <= 0:
-                            print(f"  [skillUp] already at max level 10, skip", flush=True)
-                            return _build_general_response(correlation_id)
-                    entry["level"] = new_level
-
-                    # 扣金币: 每级 200 gold
-                    cost = 200 * level_delta
-                    if not _spend_gold(role, cost):
-                        role["gold"] = max(role.get("gold", 0) - cost, 0)
-                        if cost > 0:
-                            _record_daily_action(20)
-                    print(f"  [skillUp] general {general_id} slot {found_slot} level {old_level}→{new_level} (cost={cost}, gold={role['gold']})", flush=True)
-                else:
-                    print(f"  [skillUp] skill not found in slots={slots}", flush=True)
+                    new_level = min(10, old_level + level_delta)
+                    level_delta = new_level - old_level
+                    if level_delta > 0:
+                        pfig_u = int(role.get("figure", 1008) or 1008)
+                        if pfig_u < 1000:
+                            pfig_u = FIGURE_MAP.get(pfig_u, 1008)
+                        pcfg_u = int((PROTAGONIST_CONFIG.get(pfig_u) or {}).get("cfg_id", 0))
+                        is_proto = (general_id in (pfig_u, pcfg_u)) or (
+                            general_id in PROTAGONIST_CONFIG and not any(int(gg.get("general_id", 0) or 0) == general_id for gg in role.get("generals", []))
+                        )
+                        comp_lvl = int(role.get("level", 1) or 1)
+                        if not is_proto:
+                            for g in role.get("generals", []):
+                                if int(g.get("general_id", 0)) == general_id:
+                                    comp_lvl = int(g.get("level", 1) or 1)
+                                    break
+                        avail_sp = int(role.get("skill_point", 0) or 0) if is_proto else _calc_companion_skill_points(role, general_id, comp_lvl)
+                        if avail_sp >= level_delta:
+                            entry["level"] = new_level
+                            if is_proto:
+                                role["skill_point"] = max(0, avail_sp - level_delta)
+                            cost = 200 * level_delta
+                            if int(role.get("gold", 0) or 0) >= cost:
+                                _spend_gold(role, cost)
+                            upgraded_skill = sid_val
+                            print(f"  [skillUp] gen={general_id} slot={found_slot} lv {old_level}->{new_level} (cost={cost}G)", flush=True)
+                        else:
+                            print(f"  [skillUp] gen={general_id} insufficient sp ({avail_sp} < {level_delta})", flush=True)
 
             _save()
-            print(f"  -> skillUp OK", flush=True)
-            return _build_general_response(correlation_id)
+            return _build_skill_awaken_response(correlation_id, general_id or 1001, upgraded_skill)
 
         if "FORMATION" in op_name.upper():
             role = _get_role()
@@ -9306,7 +11130,6 @@ def _dispatch_operation(operation: str, correlation_id: str, body: Any, envelope
             return _build_tavern_recruit_response(correlation_id, body)
 
         if "TAVERN" in op_upper:
-            print(f"  -> tavern info handler: {operation}", flush=True)
             return _build_tavern_info_response(correlation_id)
 
         if "GENERALADVANCED" in op_name.upper():
@@ -9324,7 +11147,8 @@ def _dispatch_operation(operation: str, correlation_id: str, body: Any, envelope
             print(f"  -> general polish handler: {operation} body={body}", flush=True)
             return _handle_polish_request(operation, body, correlation_id)
 
-        print("  -> general data", flush=True)
+        if not _is_poll_quiet():
+            print("  -> general data", flush=True)
         return _build_general_response(correlation_id)
 
 
@@ -9343,14 +11167,13 @@ def _dispatch_operation(operation: str, correlation_id: str, body: Any, envelope
         if "OPENCARD" in op_upper:
             print(f"  -> tavern openCard: {operation}", flush=True)
             return _handle_tavern_open_card(correlation_id, body)
-        print(f"  -> tavern info: {operation}", flush=True)
         return _build_tavern_info_response(correlation_id)
 
 
 
     # ── ACTIVITY ───────────────────────────────────────────────────────────────
 
-    if "ACTIVITY" in op_upper or any(k in op_upper for k in ["REWARDLOGIN", "GETREWARD", "REWARDCHECK", "FIRSTPAY", "FIRSTCHARGE", "REWARDCODE", "VITALITY", "MALL", "SEABLESS", "TURNREWARD", "REWARDCREATE", "CONSUMEHONOR", "CONSUMEDIAMOND"]):
+    if "ACTIVITY" in op_upper or ("ITEM." not in op_upper and any(k in op_upper for k in ["REWARDLOGIN", "GETREWARD", "REWARDCHECK", "FIRSTPAY", "FIRSTCHARGE", "REWARDCODE", "VITALITY", "MALLBUY", "SEABLESS", "TURNREWARD", "REWARDCREATE", "CONSUMEHONOR", "CONSUMEDIAMOND"])) or op_upper.endswith(".MALL"):
         op_name = op_upper.split(".")[-1]
         if "ANCIENTDRAGON" in op_name:
             return _handle_ancient_dragon_request(operation, body, correlation_id)
@@ -9380,7 +11203,7 @@ def _dispatch_operation(operation: str, correlation_id: str, body: Any, envelope
             if "REWARD" in op_name:
                 return _handle_reward_vitality(correlation_id, body)
             return _build_vitality_response(correlation_id)
-        if "MALL" in op_name:
+        if op_name.startswith("MALL"):
             if "BUY" in op_name:
                 return _handle_mall_buy(correlation_id, body)
             return _build_mall_response(correlation_id)
@@ -9403,7 +11226,8 @@ def _dispatch_operation(operation: str, correlation_id: str, body: Any, envelope
 
     if "FATE" in op_upper:
 
-        print("  -> fate ACK", flush=True)
+        if not _is_poll_quiet():
+            print("  -> fate ACK", flush=True)
 
         return _build_fate_response(correlation_id)
 
@@ -9486,12 +11310,37 @@ def _dispatch_operation(operation: str, correlation_id: str, body: Any, envelope
                 ratio_type = int(body.get("4_ratioType", 0))
                 time_type = int(body.get("5_timeType", 0))
 
-            # Ratio multipliers: 0: 100%, 1: 120%, 2: 150%, 3: 200%
-            TRAIN_RATES = {0: 1.0, 1: 1.2, 2: 1.5, 3: 2.0}
+            # 依据 libOnePiece.so CDlgBMTrainBegin::SetTxtAddExpEv 反汇编还原官方公式:
+            # ratioType: 0=100%(0G), 1=200%(50G), 2=300%(100G)
+            # base_exp = cfg_level_prestige[officium].training_exp * 192 (8h = 28800s = 192*150s) * rate
+            # silver_cost = 30 * officium^2 + 1000 * officium + 4000
+            TRAIN_RATES = {0: 1.0, 1: 2.0, 2: 3.0, 3: 3.0}
+            TRAIN_GOLD_COSTS = {0: 0, 1: 50, 2: 100, 3: 100}
+            TIME_DURATIONS = {0: 28800, 1: 43200, 2: 86400}
+            TIME_TICKS = {0: 192, 1: 288, 2: 576}
+
+            vip_cfg = config_loader.get_vip_cfg(int(role.get("vip_level", 0) or 0))
+            max_ratio = int(vip_cfg.get("training_ratio_max", 2) or 2)
+            if ratio_type > max_ratio:
+                ratio_type = max(0, max_ratio)
+            cost_gold = TRAIN_GOLD_COSTS.get(ratio_type, 0)
+            if cost_gold > 0:
+                if not _spend_gold(role, cost_gold):
+                    ratio_type = 0
             rate = TRAIN_RATES.get(ratio_type, 1.0)
-            duration = 28800  # 8 hours
+            officium = int(role.get("officium", 0) or 0)
+            if officium <= 0:
+                officium = config_loader.get_officium_for_level(int(role.get("level", 1) or 1))
+            p_cfg = config_loader.get_prestige_cfg(officium)
+            base_tick_exp = int(p_cfg.get("training_exp", 1020) or 1020)
+            silver_cost = 30 * (officium ** 2) + 1000 * officium + 4000
+            if float(role.get("copper", 0) or 0) >= silver_cost:
+                role["copper"] = float(role.get("copper", 0)) - float(silver_cost)
+
+            duration = TIME_DURATIONS.get(time_type, 28800)
+            ticks = TIME_TICKS.get(time_type, 192)
             now_ts = float(int(time.time()))
-            exp_awarded = int(28800 * 0.5 * rate)
+            exp_awarded = int(base_tick_exp * ticks * rate)
 
             train_list = role.setdefault("training_list", [])
             for g in role.get("generals", []):
@@ -9536,13 +11385,14 @@ def _dispatch_operation(operation: str, correlation_id: str, body: Any, envelope
                     end_t = float(t.get("training_end", now_ts))
                     total_dur = max(1.0, end_t - start_t)
                     elapsed = max(0.0, min(total_dur, now_ts - start_t))
-                    earned = int(t.get("training_experience", 3000) * (elapsed / total_dur))
+                    officium_s = int(role.get("officium", 0) or config_loader.get_officium_for_level(int(role.get("level", 1) or 1)))
+                    default_exp = int(config_loader.get_prestige_cfg(officium_s).get("training_exp", 1020) or 1020) * 192
+                    earned = int(t.get("training_experience", default_exp) * (elapsed / total_dur))
                     for g in role.get("generals", []):
                         if int(g.get("general_id", 0)) == int(gen_id):
-                            g["experience"] = int(g.get("experience", 0)) + earned
-                            g["level"] = max(int(g.get("level", 1)), min(role.get("level", 1), int(g.get("level", 1)) + 1))
-                            t["experience"] = g["experience"]
-                            t["level"] = g["level"]
+                            _grant_companion_exp(role, g, earned)
+                            t["experience"] = int(g.get("experience", 0))
+                            t["level"] = int(g.get("level", 1))
                             break
                     t["training_end"] = 0.0
                     break
@@ -9565,11 +11415,17 @@ def _dispatch_operation(operation: str, correlation_id: str, body: Any, envelope
                 gen_id = body.get("3_generalId") or body.get("generalId")
                 jump_type = int(body.get("4_type", 1))
 
-            # type 1: 快速训练 1 次 (+3000 exp)
-            # type 2: 金币训练 (+6000 exp, -5 gold)
-            # type 3: 训练 10 次 (+30000 exp, -20 gold)
-            exp_map = {1: 3000, 2: 6000, 3: 30000}
-            add_exp = exp_map.get(jump_type, 3000)
+            # type 1: 突飞1次, type 2: 金币突飞 (-5 gold), type 3: 突飞10次 (-20 gold) — 挂钩军衔基础训练经验
+            vip_cfg = config_loader.get_vip_cfg(int(role.get("vip_level", 0) or 0))
+            jump_mul = float(vip_cfg.get("jump_ratio", 1.0) or 1.0)
+            officium = int(role.get("officium", 0) or config_loader.get_officium_for_level(int(role.get("level", 1) or 1)))
+            base_tick_exp = int(config_loader.get_prestige_cfg(officium).get("training_exp", 1020) or 1020)
+            exp_map = {
+                1: max(3000, base_tick_exp * 2),
+                2: max(6000, base_tick_exp * 4),
+                3: max(30000, base_tick_exp * 20),
+            }
+            add_exp = int(exp_map.get(jump_type, exp_map[1]) * jump_mul)
             if jump_type == 2:
                 if not _spend_gold(role, 5):
                     role["gold"] = max(0, role.get("gold", 5000) - 5)
@@ -9581,8 +11437,7 @@ def _dispatch_operation(operation: str, correlation_id: str, body: Any, envelope
 
             for g in role.get("generals", []):
                 if gen_id and int(g.get("general_id", 0)) == int(gen_id):
-                    g["experience"] = int(g.get("experience", 0)) + add_exp
-                    g["level"] = max(int(g.get("level", 1)), min(role.get("level", 1), int(g.get("level", 1)) + 1))
+                    _grant_companion_exp(role, g, add_exp)
                     break
             for t in role.get("training_list", []):
                 if gen_id and int(t.get("general_id", 0)) == int(gen_id):
@@ -9602,8 +11457,8 @@ def _dispatch_operation(operation: str, correlation_id: str, body: Any, envelope
             print(f"  -> manor.trainingStatus/slot OK", flush=True)
             return _build_training_response(correlation_id)
 
-        if "TREASURE" in op_upper_check:
-            print(f"  -> manor.treasure handler: {operation} body={body}", flush=True)
+        if "TREASURE" in op_upper_check or "SEACHEST" in op_upper_check:
+            print(f"  -> manor.seaChest/treasure handler: {operation} body={body}", flush=True)
             return _handle_treasure_request(operation, body, correlation_id)
 
         if "FORGE" in op_name:
@@ -9619,8 +11474,8 @@ def _dispatch_operation(operation: str, correlation_id: str, body: Any, envelope
         return _handle_polish_request(operation, body, correlation_id)
 
     # ── TREASURE ───────────────────────────────────────────────────────────────
-    if "TREASURE" in op_upper:
-        print(f"  -> treasure handler: {operation} body={body}", flush=True)
+    if "TREASURE" in op_upper or "SEACHEST" in op_upper:
+        print(f"  -> seaChest/treasure handler: {operation} body={body}", flush=True)
         return _handle_treasure_request(operation, body, correlation_id)
 
     # ── TALENT ─────────────────────────────────────────────────────────────────
@@ -9629,7 +11484,7 @@ def _dispatch_operation(operation: str, correlation_id: str, body: Any, envelope
         return _handle_talent_request(operation, body, correlation_id)
 
     # ── ITEM ───────────────────────────────────────────────────────────────────
-    if "ITEM" in op_upper or any(k in op_upper for k in ["USING", "SELL", "UNEQUIP", "UPGRADE", "FORGE", "RISE", "HAKI", "GEM"]):
+    if "ITEM" in op_upper or any(k in op_upper for k in ["USING", "BUY", "SELL", "UNEQUIP", "UPGRADE", "FORGE", "RISE", "HAKI", "GEM"]):
         print(f"  -> item ACK for {operation}", flush=True)
         return _handle_item_request(operation, body, correlation_id)
 
@@ -9657,7 +11512,8 @@ class Handler(BaseHTTPRequestHandler):
             is_http11 = (getattr(self, "request_version", "HTTP/1.0") == "HTTP/1.1")
             keep_alive = ("keep-alive" in conn_hdr.lower()) or (is_http11 and "close" not in conn_hdr.lower())
             self.close_connection = not keep_alive
-            self.log_request(status)
+            if not getattr(self, "_quiet_log", False):
+                self.log_request(status)
             status_text = self.responses.get(status, ("OK",))[0]
             conn_val = "keep-alive" if keep_alive else "close"
             head = (
@@ -9680,7 +11536,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
     def do_GET(self) -> None:
-
+        self._quiet_log = False
         path = urlsplit(self.path).path
 
         if path == "/serverlist.js":
@@ -9761,25 +11617,17 @@ class Handler(BaseHTTPRequestHandler):
 
 
     def do_POST(self) -> None:
-
+        self._quiet_log = False
         size = int(self.headers.get("Content-Length", "0"))
-
         if size < 0 or size > 32 * 1024 * 1024:
-
             self._send(413, "text/plain; charset=utf-8", b"request too large\n")
-
             return
-
         payload = self.rfile.read(size)
-
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-
-        print(f"POST {self.path}  {len(payload)}B  [{stamp}]", flush=True)
-
-
 
         path = urlsplit(self.path).path
         if path in ("/recharge", "/api/recharge", "/pay"):
+            print(f"POST {self.path}  {len(payload)}B  [{stamp}]", flush=True)
             role = _get_role()
             role["gold"] = int(role.get("gold", 0)) + 100000
             role["vip_level"] = 10
@@ -9796,16 +11644,16 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if urlsplit(self.path).path != "/messagebroker/amf":
-
+            print(f"POST {self.path}  {len(payload)}B  [{stamp}]", flush=True)
             self._send(404, "text/plain; charset=utf-8", b"not found\n")
-
             return
 
-
-
+        quiet_flag = [False]
         try:
-            reply = dispatch_amf(payload, stamp)
+            reply = dispatch_amf(payload, stamp, quiet_flag=quiet_flag, http_path=self.path)
+            self._quiet_log = bool(quiet_flag[0])
         except Exception as exc:
+            print(f"POST {self.path}  {len(payload)}B  [{stamp}]", flush=True)
             print(f"  dispatch error: {exc}", flush=True)
             import traceback; traceback.print_exc()
             cid = str(uuid.uuid4()).upper()

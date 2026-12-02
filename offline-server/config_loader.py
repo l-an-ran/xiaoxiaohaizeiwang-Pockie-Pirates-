@@ -24,10 +24,13 @@ MONSTERS: Dict[int, Dict[str, Any]] = {}
 GENERALS: Dict[int, Dict[str, Any]] = {}
 ITEMS: Dict[int, Dict[str, Any]] = {}
 SOULS: Dict[int, Dict[str, Any]] = {}
+SUITS: Dict[int, Dict[str, Any]] = {}
+VIP_CFG: Dict[int, Dict[str, Any]] = {}
 SKILLS: Dict[int, Dict[str, Any]] = {}
 LEVEL_EXP: Dict[int, int] = {}
 NPCS_BY_SCENE: Dict[int, List[Dict[str, Any]]] = {}
 OFFICIUM_LIST: List[int] = []
+PRESTIGE_CFG: Dict[int, Dict[str, Any]] = {}
 
 _LOADED = False
 
@@ -173,11 +176,16 @@ def init_configs(db_file: Optional[Path] = None) -> bool:
     except Exception as e:
         print(f"[CONFIG] Error loading cfg_npc: {e}")
 
-    # 11. Officium list
+    # 11. Officium list & cfg_level_prestige
+    OFFICIUM_LIST.clear()
+    PRESTIGE_CFG.clear()
     try:
-        rows = cur.execute("SELECT officium FROM cfg_level_prestige WHERE officium IS NOT NULL ORDER BY officium ASC").fetchall()
+        rows = cur.execute("SELECT * FROM cfg_level_prestige WHERE officium IS NOT NULL ORDER BY officium ASC").fetchall()
         for r in rows:
-            OFFICIUM_LIST.append(int(r["officium"]))
+            d = _dict_from_row(r)
+            off_val = int(d["officium"])
+            OFFICIUM_LIST.append(off_val)
+            PRESTIGE_CFG[off_val] = d
         print(f"[CONFIG] Loaded {len(OFFICIUM_LIST)} officium ranks")
     except Exception as e:
         print(f"[CONFIG] Error loading cfg_level_prestige: {e}")
@@ -192,6 +200,28 @@ def init_configs(db_file: Optional[Path] = None) -> bool:
         print(f"[CONFIG] Loaded {len(SOULS)} souls")
     except Exception as e:
         print(f"[CONFIG] Error loading cfg_soul: {e}")
+
+    # 13. Suits
+    SUITS.clear()
+    try:
+        rows = cur.execute("SELECT * FROM cfg_suit WHERE cfg_suit_id IS NOT NULL").fetchall()
+        for r in rows:
+            d = _dict_from_row(r)
+            SUITS[int(d["cfg_suit_id"])] = d
+        print(f"[CONFIG] Loaded {len(SUITS)} suits")
+    except Exception as e:
+        print(f"[CONFIG] Error loading cfg_suit: {e}")
+
+    # 14. VIP tiers
+    VIP_CFG.clear()
+    try:
+        rows = cur.execute("SELECT * FROM cfg_VIP WHERE vip_level IS NOT NULL").fetchall()
+        for r in rows:
+            d = _dict_from_row(r)
+            VIP_CFG[int(d["vip_level"])] = d
+        print(f"[CONFIG] Loaded {len(VIP_CFG)} VIP tiers")
+    except Exception as e:
+        print(f"[CONFIG] Error loading cfg_VIP: {e}")
 
     conn.close()
     _LOADED = True
@@ -264,6 +294,28 @@ def get_soul(soul_id: int) -> Optional[Dict[str, Any]]:
     return SOULS.get(int(soul_id))
 
 
+def get_suit(suit_id: int) -> Optional[Dict[str, Any]]:
+    ensure_loaded()
+    return SUITS.get(int(suit_id))
+
+
+def get_vip_cfg(vip_level: int) -> Dict[str, Any]:
+    ensure_loaded()
+    lvl = int(vip_level or 0)
+    if lvl in VIP_CFG:
+        return VIP_CFG[lvl]
+    if 99 in VIP_CFG and lvl <= 0:
+        return VIP_CFG[99]
+    return {
+        "vip_level": lvl,
+        "tax_max": 10 if lvl < 3 else (20 if lvl < 5 else (30 if lvl < 7 else (40 if lvl < 8 else 50))),
+        "ap_charge": 50 if lvl >= 10 else max(1, lvl * 3),
+        "training_slot_max": min(7, 2 + max(0, lvl + 1) // 2),
+        "training_ratio_max": 3 if lvl >= 7 else (2 if lvl >= 5 else 1),
+        "jump_ratio": 2.0 if lvl >= 9 else 1.0,
+    }
+
+
 SOUL_SLOT_KEYS = (
     "main_soul", "vice_soul", "tert_soul", "fourth_soul",
     "fifth_soul", "sixth_soul", "seventh_soul", "eighth_soul",
@@ -275,6 +327,9 @@ _EQUIP_ABILITY_FIELD = {
     3: "physical_defence",
     4: "spell_attack",
     5: "spell_defence",
+    6: "hit",
+    7: "dodge",
+    8: "critic",
     9: "speed",
 }
 
@@ -293,6 +348,39 @@ _SOUL_ABILITY_FIELD = {
     14: "critic_resist",
 }
 
+# Percentage-scaling inlaid shells (type=4 in cfg_item): effect_value / 10000.0
+_SHELL_PCT_FIELD = {
+    1: "hp",
+    9: "speed",
+    10: "physical_attack",
+    11: "spell_attack",
+    15: "physical_defence",
+    16: "spell_defence",
+}
+
+# Flat rating inlaid shells (units match CDlgBMDetailedInfo: /10 for 6/7/8, /100 for 12/13/14)
+_SHELL_FLAT_FIELD = {
+    6: "hit",
+    7: "dodge",
+    8: "critic",
+    12: "parray",
+    13: "parry_penerate",
+    14: "critic_resist",
+}
+
+
+def apply_pct_shell_bonuses(stats: Dict[str, Any], pct_bonuses: Dict[str, float]) -> None:
+    """Apply percentage shell multipliers (in-place) after base+equip+suit+soul+talent sums."""
+    for field, pct in pct_bonuses.items():
+        if pct <= 0.0:
+            continue
+        cur_val = int(stats.get(field, 0) or 0)
+        if cur_val > 0:
+            add_v = max(1, int(round(cur_val * pct)))
+            stats[field] = cur_val + add_v
+            if field == "hp" and "hp_max" in stats:
+                stats["hp_max"] = int(stats.get("hp_max", cur_val) or cur_val) + add_v
+
 
 def calc_equip_soul_bonuses(
     items: List[Dict[str, Any]],
@@ -302,7 +390,7 @@ def calc_equip_soul_bonuses(
     gid: int,
     proto_ids: set,
 ) -> Dict[str, Any]:
-    """Compute cumulative equip + soul attribute bonuses, scores, and resolved 8 soul slots."""
+    """Compute cumulative equip + inlaid shells + suit set + soul bonuses, scores, and 8 soul slots."""
     ensure_loaded()
     bonuses: Dict[str, Any] = {
         "hp": 0,
@@ -321,10 +409,17 @@ def calc_equip_soul_bonuses(
         "spell_derate": 0,
         "parray": 0,
         "parry_penerate": 0,
+        "marole": 0,
         "equip_score": 0,
+        "gem_score": 0,
+        "suit_score": 0,
         "soul_score": 0,
+        "pct_bonuses": {},
         "soul_slots": {sk: 0 for sk in SOUL_SLOT_KEYS},
     }
+
+    suit_counts: Dict[int, int] = {}
+    pct_bonuses: Dict[str, float] = bonuses["pct_bonuses"]
 
     for it in items:
         if int(it.get("equiped", 0) or 0) != 1:
@@ -355,6 +450,53 @@ def calc_equip_soul_bonuses(
             bonuses[field] += grow
         qual = max(1, int(cfg.get("quality") or 1))
         bonuses["equip_score"] += qual * 50 + enh_lvl * 25
+
+        # Track suit membership (cfg_suit_id > 0)
+        suit_id = int(cfg.get("cfg_suit_id") or 0)
+        if suit_id > 0:
+            suit_counts[suit_id] = suit_counts.get(suit_id, 0) + 1
+
+        # Evaluate inlaid shells in hole1..hole6
+        max_holes = int(cfg.get("hole_amount") or 6)
+        if max_holes <= 0:
+            max_holes = 6
+        for h_idx in range(1, min(6, max_holes) + 1):
+            gem_cid = int(it.get(f"hole{h_idx}", 0) or 0)
+            if gem_cid <= 0:
+                continue
+            gcfg = get_item(gem_cid)
+            if not gcfg or int(gcfg.get("type") or 0) != 4:
+                continue
+            eff_type = int(gcfg.get("effect_type") or 0)
+            eff_val = int(gcfg.get("effect_value") or 0)
+            g_lvl = max(1, int(gcfg.get("gem_level") or ((gem_cid - 500001) % 10 + 1 if 500001 <= gem_cid <= 500200 else 1)))
+            g_qual = max(1, int(gcfg.get("quality") or 1))
+            bonuses["gem_score"] += g_lvl * g_qual * 50 + g_lvl * 50
+            if eff_type in _SHELL_PCT_FIELD and eff_val > 0:
+                pfield = _SHELL_PCT_FIELD[eff_type]
+                pct_bonuses[pfield] = pct_bonuses.get(pfield, 0.0) + (eff_val / 10000.0)
+            elif eff_type in _SHELL_FLAT_FIELD and eff_val > 0:
+                ffield = _SHELL_FLAT_FIELD[eff_type]
+                bonuses[ffield] += eff_val
+            elif eff_type == 17 and eff_val > 0:
+                bonuses["marole"] += max(1, int(round(eff_val / 100.0)))
+
+    # Apply Suit Set thresholds (3 / 4 / 5 / 6 pieces -> add_type1..4 / add_value1..4)
+    for sid, cnt in suit_counts.items():
+        if cnt < 3:
+            continue
+        scfg = get_suit(sid)
+        if not scfg:
+            continue
+        bonuses["suit_score"] += (cnt - 2) * max(1, sid) * 300
+        for tier_idx, min_pcs in ((1, 3), (2, 4), (3, 5), (4, 6)):
+            if cnt < min_pcs:
+                continue
+            atype = int(scfg.get(f"add_type{tier_idx}") or 0)
+            aval = int(scfg.get(f"add_value{tier_idx}") or 0)
+            afield = _EQUIP_ABILITY_FIELD.get(atype)
+            if afield and aval > 0:
+                bonuses[afield] += aval
 
     soul_by_id = {
         int(s.get("soul_id", 0)): s
@@ -436,6 +578,17 @@ def get_officium_for_level(level: int) -> int:
         else:
             break
     return res
+
+
+def get_prestige_cfg(officium: int) -> Dict[str, Any]:
+    ensure_loaded()
+    off = max(1, int(officium or 1))
+    if off in PRESTIGE_CFG:
+        return PRESTIGE_CFG[off]
+    if OFFICIUM_LIST:
+        nearest = max((o for o in OFFICIUM_LIST if o <= off), default=OFFICIUM_LIST[0])
+        return PRESTIGE_CFG.get(nearest, {"officium": off, "training_exp": 1020})
+    return {"officium": off, "training_exp": 1020 + (off - 1) * 140}
 
 
 def get_skills_by_job(job: int, exclude_skill: int = 0, rank: int = 1) -> List[int]:

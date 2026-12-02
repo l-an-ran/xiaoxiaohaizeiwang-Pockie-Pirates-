@@ -8,8 +8,8 @@ sdkInfo:
 packageInfo:
   forcedPackageId: 127
 versionInfo:
-  versionCode: '1024'
-  versionName: '0.14'
+  versionCode: '1026'
+  versionName: '0.16'
 doNotCompress:
 - arsc
 - mp3
